@@ -37,7 +37,37 @@ interface OidcDiscoveryResponse {
   readonly token_endpoint?: unknown;
 }
 
+interface CapturedOidcCallbackParams {
+  readonly code: string | null;
+  readonly state: string | null;
+  readonly error: string | null;
+  readonly errorDescription: string | null;
+}
+
 export const isWebOidcSupported = true;
+
+function readOidcCallbackParamsFromWindow(): CapturedOidcCallbackParams | null {
+  if (typeof window === "undefined" || !window.location) {
+    return null;
+  }
+  try {
+    const params = new URLSearchParams(window.location.search);
+    const code = params.get("code");
+    const state = params.get("state");
+    const error = params.get("error");
+    const errorDescription = params.get("error_description");
+    if (!code && !error) {
+      return null;
+    }
+    return { code, state, error, errorDescription };
+  } catch {
+    return null;
+  }
+}
+
+// Capture callback parameters synchronously at module load before Expo Router's
+// initial startup <Redirect> can replace the URL and strip `?code=&state=`.
+let capturedCallbackParams: CapturedOidcCallbackParams | null = readOidcCallbackParamsFromWindow();
 
 function bytesToBase64Url(bytes: Uint8Array): string {
   let binary = "";
@@ -162,15 +192,26 @@ function readPendingTransaction(): PendingPkceTransaction | null {
   }
 }
 
+const OIDC_CALLBACK_QUERY_KEYS = [
+  "code",
+  "state",
+  "session_state",
+  "iss",
+  "error",
+  "error_description",
+] as const;
+
 function stripOidcParamsFromCurrentUrl(): void {
   try {
     const url = new URL(window.location.href);
-    url.searchParams.delete("code");
-    url.searchParams.delete("state");
-    url.searchParams.delete("session_state");
-    url.searchParams.delete("iss");
-    url.searchParams.delete("error");
-    url.searchParams.delete("error_description");
+    let mutated = false;
+    for (const key of OIDC_CALLBACK_QUERY_KEYS) {
+      if (url.searchParams.has(key)) {
+        url.searchParams.delete(key);
+        mutated = true;
+      }
+    }
+    if (!mutated) return;
     const cleanUrl = `${url.pathname}${url.search}${url.hash}`;
     // Preserve window.history.state so Expo Router's history tracking stays intact.
     window.history.replaceState(window.history.state, "", cleanUrl);
@@ -282,11 +323,11 @@ export async function consumeOidcCallbackIfPresent(
     return null;
   }
 
-  const params = new URLSearchParams(window.location.search);
-  const code = params.get("code");
-  const state = params.get("state");
-  const error = params.get("error");
-  const errorDescription = params.get("error_description");
+  const callbackParams = readOidcCallbackParamsFromWindow() ?? capturedCallbackParams;
+  capturedCallbackParams = null;
+  if (!callbackParams) return null;
+
+  const { code, state, error, errorDescription } = callbackParams;
   if (!code && !error) return null;
 
   const tx = readPendingTransaction();

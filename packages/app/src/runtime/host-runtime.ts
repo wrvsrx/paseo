@@ -2254,7 +2254,6 @@ export class HostRuntimeStore {
   private async runBoot(): Promise<void> {
     const override = readConfiguredLocalDaemonOverride();
     await this.loadRegistry();
-    await this.completePendingOidcSignInIfPresent();
 
     let isE2E: string | null = null;
     try {
@@ -2343,6 +2342,10 @@ export class HostRuntimeStore {
       projectIconCache.setHosts(profiles.map((profile) => profile.serverId));
       await projectIconCache.restore();
       this.setHostsAndSync(profiles);
+      // Complete any pending browser OIDC redirect callback before marking the
+      // registry ready so Expo Router's startup redirect neither strips
+      // `?code=&state=` nor navigates away before the newly signed-in host exists.
+      await this.completePendingOidcSignInIfPresent();
     } catch (error) {
       console.error("[HostRuntime] Failed to load host registry from storage", error);
     } finally {

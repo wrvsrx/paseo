@@ -148,4 +148,92 @@ describe("web OIDC PKCE flow", () => {
     expect(saved?.token).toBe(issuedJwt);
     expect(saved?.refreshToken).toBe("rt-1");
   });
+
+  it("still completes callback captured at module load even if the router strips query params first", async () => {
+    const sessionData = new Map<string, string>();
+    const issuer = "https://idm.example.com";
+    const exp = Math.floor(Date.now() / 1000) + 600;
+    const issuedJwt = makeFakeJwt({ aud: "dormitory-paseo", sub: "wrvsrx", exp });
+    sessionData.set(
+      "paseo:oidc:pending-pkce:v1",
+      JSON.stringify({
+        state: "state-early-capture",
+        codeVerifier: "verifier-early-capture",
+        redirectUri: "https://paseo.example.com/",
+        issuer,
+        clientId: "dormitory-paseo",
+        scopes: ["openid", "profile", "email"],
+        tokenEndpoint: `${issuer}/oauth2/token`,
+        authorizationEndpoint: `${issuer}/oauth2/authorize`,
+        createdAt: Date.now(),
+        pendingHost: { endpoint: "paseo.dormitory.example.com:9162", useTls: true },
+      }),
+    );
+
+    let currentHref = "https://paseo.example.com/?code=early-code&state=state-early-capture";
+    const replaceState = vi.fn();
+    (globalThis as { window?: unknown }).window = {
+      location: {
+        get origin() {
+          return new URL(currentHref).origin;
+        },
+        get href() {
+          return currentHref;
+        },
+        get search() {
+          return new URL(currentHref).search;
+        },
+        assign: vi.fn(),
+      },
+      history: {
+        state: { __expo_router_id: "entry-2" },
+        replaceState,
+      },
+      sessionStorage: {
+        getItem: (key: string) => sessionData.get(key) ?? null,
+        setItem: (key: string, value: string) => sessionData.set(key, value),
+        removeItem: (key: string) => sessionData.delete(key),
+      },
+    };
+
+    // Fresh module evaluation simulates landing on `/?code=...&state=...`.
+    vi.resetModules();
+    const freshWebPkce = await import("./oidc-pkce.web");
+
+    // Simulate Expo Router redirecting to a saved host route and wiping search params
+    // before HostRuntime calls consumeOidcCallbackIfPresent().
+    currentHref = "https://paseo.example.com/h/srv-existing";
+
+    const fetchMock = vi.fn(async (url: string | URL | Request) => {
+      if (String(url) === `${issuer}/oauth2/token`) {
+        return new Response(
+          JSON.stringify({ access_token: issuedJwt, refresh_token: "rt-early" }),
+          {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          },
+        );
+      }
+      return new Response("Not Found", { status: 404 });
+    }) as unknown as typeof fetch;
+
+    const sessionStore = new OidcSessionStore(createMemoryStorage());
+    const result = await freshWebPkce.consumeOidcCallbackIfPresent({
+      fetch: fetchMock,
+      sessionStore,
+    });
+
+    expect(result).toEqual({
+      ok: true,
+      oidc: {
+        issuer,
+        clientId: "dormitory-paseo",
+        scopes: ["openid", "profile", "email"],
+      },
+      pendingHost: { endpoint: "paseo.dormitory.example.com:9162", useTls: true },
+    });
+    expect(replaceState).not.toHaveBeenCalled();
+    const saved = await sessionStore.getSession(issuer, "dormitory-paseo");
+    expect(saved?.token).toBe(issuedJwt);
+  });
 });
