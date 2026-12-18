@@ -263,6 +263,7 @@ export function createAntigravityProvider(): ProviderRegistration {
       loadReplayQuietPeriodMs: 200,
       loadReplayEndsAtResponse: antigravityLoadReplayEndsAtResponse,
       includeToolCall: (toolCall) => !relayedSubagentToolCallId.test(toolCall.id),
+      steerActivePrompt: true,
       // COMPAT(antigravityAcpV1DeferredTurn): added in v0.18.0, remove once Antigravity CLI supports ACP v2 state_update.
       deferTurnOnRunningTools: {
         keepsTurnOpen(toolCall) {

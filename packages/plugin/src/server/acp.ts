@@ -87,6 +87,11 @@ export interface AcpOptions {
    */
   includeToolCall?: (toolCall: AcpToolCallSnapshot) => boolean;
   /**
+   * Allow steering an active `session/prompt` by sending a concurrent `session/prompt`
+   * on the same session without sending `session/cancel` first.
+   */
+  steerActivePrompt?: boolean;
+  /**
    * Keep a turn open after `end_turn` while qualifying tool calls are still running,
    * settling once those tools finish and the agent finishes its follow-up reply.
    */
