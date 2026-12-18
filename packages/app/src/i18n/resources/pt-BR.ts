@@ -2308,6 +2308,18 @@ export const ptBR: TranslationResources = {
       title: "Senha incorreta",
       description: "A senha salva foi recusada por este host.",
     },
+    oidcRequired: {
+      title: "Login necessário",
+      description: "Faça login com logon único (SSO) para conectar a este host.",
+    },
+    oidcSessionExpired: {
+      title: "Sessão expirada",
+      description: "Sua sessão SSO expirou. Faça login novamente para reconectar.",
+    },
+    oidcInvalid: {
+      title: "Login recusado",
+      description: "Este host recusou suas credenciais SSO. Faça login novamente.",
+    },
     updateRequired: {
       title: "Atualize o Paseo para conectar",
       incompatibleDescription: "Este host requer uma versão mais recente do Paseo.",
@@ -2325,12 +2337,14 @@ export const ptBR: TranslationResources = {
     messageFromHost: "Mensagem de {{hostName}}: “{{message}}”",
     shortStatus: {
       passwordRequired: "Senha necessária",
+      signInRequired: "Login necessário",
       updateRequired: "Atualização necessária",
       pairingRequired: "Pareamento necessário",
       refused: "Recusado",
     },
     actions: {
       enterPassword: "Digitar senha",
+      signInWithSso: "Entrar com SSO",
       pairLink: "Colar link de pareamento",
       scanQr: "Escanear código QR",
       checkForUpdates: "Verificar atualizações",

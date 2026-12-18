@@ -8,7 +8,8 @@ import {
   type DaemonHelloRejection,
 } from "@getpaseo/client/internal/daemon-client";
 import type { DaemonClientConfig } from "@getpaseo/client/internal/daemon-client";
-import type { HostConnection } from "@/types/host-connection";
+import type { HostConnection, HostOidcConfig } from "@/types/host-connection";
+import { defaultOidcSessionStore } from "@/oidc/oidc-store";
 import { createAppFrameCodecs } from "@/runtime/frame-codecs";
 import { createAppWebSocketFactory } from "@/runtime/websocket-factory";
 import { createHostLogger } from "@/runtime/host-logger";
@@ -184,6 +185,7 @@ export async function buildClientConfig(
     trace?: DaemonClientConfig["trace"];
     createPluginClientBundleStore?: DaemonClientConfig["createPluginClientBundleStore"];
     password?: string;
+    oidc?: HostOidcConfig;
   } = {},
   deps: Pick<
     DaemonConnectionDependencies<DaemonProbeClient>,
@@ -238,9 +240,24 @@ export async function buildClientConfig(
   }
 
   if (connection.type === "directTcp") {
+    const oidcConfig = options.oidc;
     return {
       ...base,
       url: buildDaemonWebSocketUrl(connection.endpoint, { useTls: connection.useTls ?? false }),
+      ...(oidcConfig
+        ? {
+            oidc: {
+              getAccessToken: (tokenOpts) =>
+                defaultOidcSessionStore.getValidAccessToken({
+                  issuer: oidcConfig.issuer,
+                  clientId: oidcConfig.clientId,
+                  audience: oidcConfig.audience,
+                  forceRefresh: tokenOpts?.forceRefresh,
+                }),
+              ...(oidcConfig.wsTicketPath ? { wsTicketPath: oidcConfig.wsTicketPath } : {}),
+            },
+          }
+        : {}),
     };
   }
 
@@ -336,6 +353,7 @@ interface ProbeOptions {
   serverId?: string;
   timeoutMs?: number;
   password?: string;
+  oidc?: HostOidcConfig;
   capabilities?: DaemonClientConfig["capabilities"];
   trace?: DaemonClientConfig["trace"];
   createPluginClientBundleStore?: DaemonClientConfig["createPluginClientBundleStore"];

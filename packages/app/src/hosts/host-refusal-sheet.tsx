@@ -42,6 +42,7 @@ import {
   useHostRuntimeSnapshot,
   useHosts,
 } from "@/runtime/host-runtime";
+import { startOidcSignInForSavedHost } from "@/oidc/start-host-oidc";
 import type { ShortcutKey } from "@/utils/format-shortcut";
 
 const FLEX_ONE_STYLE = { flex: 1 } as const;
@@ -181,6 +182,7 @@ function HostRefusalSheet({
 
   const [password, setPassword] = useState("");
   const [isPasswordVisible, setIsPasswordVisible] = useState(false);
+  const [preferPasswordForm, setPreferPasswordForm] = useState(false);
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [resetCount, bumpResetCount] = useReducer((count: number) => count + 1, 0);
@@ -199,7 +201,8 @@ function HostRefusalSheet({
     [effectiveRejection, hostName, t],
   );
 
-  const showPasswordForm = effectiveRejection !== null && isPasswordRefusal(effectiveRejection);
+  const showPasswordForm =
+    effectiveRejection !== null && (preferPasswordForm || isPasswordRefusal(effectiveRejection));
 
   const header = useMemo<SheetHeader>(
     () => ({
@@ -273,6 +276,32 @@ function HostRefusalSheet({
   const executeNonPasswordAction = useCallback(
     async (action: HostRefusalAction) => {
       if (isSubmitting) return;
+      if (action.kind === "enter_password") {
+        setPreferPasswordForm(true);
+        setErrorMessage(null);
+        return;
+      }
+      if (action.kind === "sign_in_oidc") {
+        const host = hosts.find((entry) => entry.serverId === serverId);
+        if (!host) return;
+        setIsSubmitting(true);
+        setHostRefusalSubmitting(serverId);
+        setErrorMessage(null);
+        try {
+          await startOidcSignInForSavedHost({
+            host,
+            rejection: effectiveRejection,
+          });
+        } catch (error) {
+          const message =
+            error instanceof Error ? error.message : t("pairing.direct.errors.unableToConnect");
+          setErrorMessage(message);
+        } finally {
+          setHostRefusalSubmitting(null);
+          setIsSubmitting(false);
+        }
+        return;
+      }
       if (action.kind === "retry") {
         setIsSubmitting(true);
         setHostRefusalSubmitting(serverId);
@@ -304,7 +333,7 @@ function HostRefusalSheet({
       dismissHostRefusalSheet(serverId, episode);
       runRefusalAction(action);
     },
-    [effectiveRejection, episode, isSubmitting, runRefusalAction, serverId, t],
+    [effectiveRejection, episode, hosts, isSubmitting, runRefusalAction, serverId, t],
   );
 
   const handlePrimaryPress = useCallback(() => {
@@ -362,6 +391,8 @@ function HostRefusalSheet({
     ],
   );
 
+  const displayedError = errorMessage ?? actionErrorMessage;
+
   if (!effectiveRejection || !presentation) return null;
 
   return (
@@ -400,7 +431,7 @@ function HostRefusalSheet({
             serverId={serverId}
             controlSize={controlSize}
             resetCount={resetCount}
-            errorMessage={errorMessage ?? actionErrorMessage}
+            errorMessage={displayedError}
             isPasswordVisible={isPasswordVisible}
             isSubmitting={isSubmitting}
             onChangeText={handlePasswordChange}
@@ -409,11 +440,11 @@ function HostRefusalSheet({
           />
         ) : null}
 
-        {!showPasswordForm && actionErrorMessage ? (
+        {!showPasswordForm && displayedError ? (
           <InlineAlert
             size="sm"
             variant="error"
-            title={actionErrorMessage}
+            title={displayedError}
             testID="host-refusal-sheet-error"
           />
         ) : null}

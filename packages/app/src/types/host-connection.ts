@@ -26,9 +26,10 @@ import {
   defaultHostAppearance,
   HostAppearanceSchema,
 } from "@/hosts/appearance";
+import { hostOidcConfigEquals, HostOidcConfigSchema, type HostOidcConfig } from "@/oidc/oidc-types";
 import { z } from "zod";
 
-export { DirectTcpHostConnectionSchema };
+export { DirectTcpHostConnectionSchema, HostOidcConfigSchema, type HostOidcConfig };
 export type DirectTcpHostConnection = Omit<WireDirectTcpHostConnection, "password">;
 
 export interface DirectSocketHostConnection {
@@ -85,6 +86,7 @@ export type HostLifecycle = Record<string, never>;
 export interface HostProfile {
   serverId: string;
   password?: string;
+  oidc?: HostOidcConfig;
   label: string;
   appearance: HostAppearance;
   lifecycle: HostLifecycle;
@@ -282,6 +284,7 @@ function hasProfileChanged(input: {
   previous: HostProfile;
   serverId: string;
   password?: string;
+  oidc?: HostOidcConfig;
   createdAt: string;
   label: string;
   preferredConnectionId: string;
@@ -293,6 +296,7 @@ function hasProfileChanged(input: {
     input.matchingCount > 1 ||
     previous.serverId !== input.serverId ||
     input.password !== previous.password ||
+    !hostOidcConfigEquals(previous.oidc, input.oidc) ||
     input.createdAt !== previous.createdAt ||
     input.label !== previous.label ||
     input.preferredConnectionId !== previous.preferredConnectionId ||
@@ -317,6 +321,43 @@ export interface UpsertHostConnectionResult {
   identityReplaced: boolean;
 }
 
+function resolveNextHostAuth(input: {
+  prev: HostProfile;
+  password: string | undefined;
+  oidc: HostOidcConfig | undefined;
+  identityReplaced: boolean;
+}): {
+  base: Omit<HostProfile, "password" | "oidc">;
+  password: string | undefined;
+  oidc: HostOidcConfig | undefined;
+} {
+  const { password: savedPassword, oidc: savedOidc, ...base } = input.prev;
+  const password = input.password || (input.identityReplaced ? undefined : savedPassword);
+  const oidc = input.oidc ?? (input.identityReplaced ? undefined : savedOidc);
+  return { base, password, oidc };
+}
+
+function resolveKeptHostConnections(
+  savedConnections: HostConnection[],
+  normalizedConnection: HostConnection,
+  identityReplaced: boolean,
+): HostConnection[] {
+  const isRandomWindowsOwnerPipe =
+    normalizedConnection.type === "directPipe" &&
+    normalizedConnection.path.startsWith("\\\\.\\pipe\\paseo-owner-");
+  const withoutReplacedRelays = identityReplaced
+    ? savedConnections.filter((connection) => connection.type !== "relay")
+    : savedConnections;
+  const filtered = withoutReplacedRelays.filter(
+    (connection) =>
+      !isRandomWindowsOwnerPipe ||
+      connection.type !== "directPipe" ||
+      !connection.path.startsWith("\\\\.\\pipe\\paseo-owner-") ||
+      connection.id === normalizedConnection.id,
+  );
+  return upsertHostConnectionById(filtered, normalizedConnection);
+}
+
 export function upsertHostConnectionInProfiles(input: {
   profiles: HostProfile[];
   serverId: string;
@@ -324,6 +365,7 @@ export function upsertHostConnectionInProfiles(input: {
   connection: HostConnection;
   preferConnection?: boolean;
   password?: string;
+  oidc?: HostOidcConfig;
   now?: string;
 }): UpsertHostConnectionResult {
   const serverId = input.serverId.trim();
@@ -333,9 +375,9 @@ export function upsertHostConnectionInProfiles(input: {
 
   const now = input.now ?? new Date().toISOString();
   const password = input.password;
+  const oidc = input.oidc;
   const normalizedConnection = input.connection;
-  const labelTrimmed = input.label?.trim() ?? "";
-  const derivedLabel = labelTrimmed || serverId;
+  const derivedLabel = input.label?.trim() || serverId;
   const existing = input.profiles;
   const matchingIndexes = existing.reduce<number[]>((matches, daemon, index) => {
     if (
@@ -355,6 +397,7 @@ export function upsertHostConnectionInProfiles(input: {
     const profile: HostProfile = {
       serverId,
       ...(password ? { password } : {}),
+      ...(oidc ? { oidc } : {}),
       label: derivedLabel,
       appearance: defaultHostAppearance(),
       lifecycle: defaultLifecycle(),
@@ -375,23 +418,12 @@ export function upsertHostConnectionInProfiles(input: {
   const identityReplaced =
     normalizedConnection.type === "relay" &&
     findReplacedRelayKey(savedConnections, normalizedConnection.daemonPublicKeyB64) !== null;
-  const isRandomWindowsOwnerPipe =
-    normalizedConnection.type === "directPipe" &&
-    normalizedConnection.path.startsWith("\\\\.\\pipe\\paseo-owner-");
-  const keptConnections = (
-    identityReplaced
-      ? savedConnections.filter((connection) => connection.type !== "relay")
-      : savedConnections
-  ).filter(
-    (connection) =>
-      !isRandomWindowsOwnerPipe ||
-      connection.type !== "directPipe" ||
-      !connection.path.startsWith("\\\\.\\pipe\\paseo-owner-") ||
-      connection.id === normalizedConnection.id,
+  const nextConnections = resolveKeptHostConnections(
+    savedConnections,
+    normalizedConnection,
+    identityReplaced,
   );
-  const nextConnections = upsertHostConnectionById(keptConnections, normalizedConnection);
-  const { password: savedPassword, ...prevWithoutPassword } = prev;
-  const nextPassword = password || (identityReplaced ? undefined : savedPassword);
+  const nextAuth = resolveNextHostAuth({ prev, password, oidc, identityReplaced });
   const nextLifecycle = prev.lifecycle;
   const nextLabel = prev.label === prev.serverId ? derivedLabel : prev.label;
   const keepsPreviousPreference =
@@ -409,7 +441,8 @@ export function upsertHostConnectionInProfiles(input: {
     matchingCount: matchingIndexes.length,
     previous: prev,
     serverId,
-    password: nextPassword,
+    password: nextAuth.password,
+    oidc: nextAuth.oidc,
     createdAt: nextCreatedAt,
     label: nextLabel,
     preferredConnectionId: nextPreferredConnectionId,
@@ -422,8 +455,9 @@ export function upsertHostConnectionInProfiles(input: {
   }
 
   const nextProfile: HostProfile = {
-    ...prevWithoutPassword,
-    ...(nextPassword ? { password: nextPassword } : {}),
+    ...nextAuth.base,
+    ...(nextAuth.password ? { password: nextAuth.password } : {}),
+    ...(nextAuth.oidc ? { oidc: nextAuth.oidc } : {}),
     serverId,
     label: nextLabel,
     lifecycle: nextLifecycle,
@@ -602,6 +636,7 @@ const StoredHostConnectionSchema = z.discriminatedUnion("type", [
 const StoredHostProfileSchema = z.strictObject({
   serverId: z.string().trim().min(1),
   password: z.string().optional(),
+  oidc: HostOidcConfigSchema.optional(),
   label: z.string().optional(),
   appearance: HostAppearanceSchema.optional(),
   lifecycle: z.strictObject({}).optional(),
@@ -724,6 +759,7 @@ function readStoredHost(entry: unknown): StoredHostRead | null {
     profile: {
       serverId,
       ...(password ? { password } : {}),
+      ...(record.oidc ? { oidc: record.oidc } : {}),
       label,
       appearance: record.appearance ?? defaultHostAppearance(),
       lifecycle: defaultLifecycle(),

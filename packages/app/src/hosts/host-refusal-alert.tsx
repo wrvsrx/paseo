@@ -17,6 +17,7 @@ import {
 } from "@/hosts/host-refusal";
 import { HostRefusalBody, HostRefusalInlineAlert } from "@/hosts/host-refusal-body";
 import { getHostRuntimeStore } from "@/runtime/host-runtime";
+import { startOidcSignInForSavedHost } from "@/oidc/start-host-oidc";
 import { buildSettingsSectionRoute } from "@/utils/host-routes";
 
 export { HostRefusalBody, HostRefusalInlineAlert };
@@ -32,6 +33,20 @@ export function useHostRefusalAction(serverId: string): (action: HostRefusalActi
         case "enter_password":
           if (serverId) openHostRefusalSheet(serverId);
           return;
+        case "sign_in_oidc": {
+          if (!serverId) return;
+          const store = getHostRuntimeStore();
+          const host = store.getHosts().find((entry) => entry.serverId === serverId);
+          if (!host) return;
+          const snapshot = store.getSnapshot(serverId);
+          void startOidcSignInForSavedHost({
+            host,
+            rejection: snapshot?.helloRejection ?? null,
+          }).catch(() => {
+            openHostRefusalSheet(serverId);
+          });
+          return;
+        }
         case "pair_link":
           openPairLink();
           return;

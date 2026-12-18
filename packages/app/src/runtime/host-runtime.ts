@@ -69,6 +69,9 @@ import { HostConfirmations, type HostConfirmationRequest } from "./host-confirma
 import { shouldUseDesktopDaemon } from "@/desktop/daemon/desktop-daemon";
 import { isWeb } from "@/constants/platform";
 import { connectToDaemon, getConnectionHelloRejection } from "@/utils/test-daemon-connection";
+import { consumeOidcCallbackIfPresent } from "@/oidc/oidc-pkce";
+import { defaultOidcSessionStore } from "@/oidc/oidc-store";
+import { hostOidcConfigEquals, type HostOidcConfig } from "@/oidc/oidc-types";
 import { isPasswordRefusal } from "@/hosts/host-refusal";
 import { getOrCreateClientId } from "@/utils/client-id";
 import { z } from "zod";
@@ -732,12 +735,27 @@ function createDefaultDeps(
         });
       }
       if (connection.type === "directTcp") {
+        const oidcConfig = host.oidc;
         return new DaemonClient({
           ...base,
           ...webSocketConfig,
           url: buildDaemonWebSocketUrl(connection.endpoint, {
             useTls: connection.useTls ?? false,
           }),
+          ...(oidcConfig
+            ? {
+                oidc: {
+                  getAccessToken: (tokenOpts) =>
+                    defaultOidcSessionStore.getValidAccessToken({
+                      issuer: oidcConfig.issuer,
+                      clientId: oidcConfig.clientId,
+                      audience: oidcConfig.audience,
+                      forceRefresh: tokenOpts?.forceRefresh,
+                    }),
+                  ...(oidcConfig.wsTicketPath ? { wsTicketPath: oidcConfig.wsTicketPath } : {}),
+                },
+              }
+            : {}),
         });
       }
       return new DaemonClient({
@@ -779,6 +797,7 @@ function createDefaultDeps(
       return connectToDaemon(connection, {
         ...(host.serverId ? { serverId: host.serverId } : {}),
         ...(host.password ? { password: host.password } : {}),
+        ...(host.oidc ? { oidc: host.oidc } : {}),
         ...(timeoutMs !== undefined ? { timeoutMs } : {}),
         capabilities: appCapabilities,
         trace: createPerformanceTrace({ host: host.serverId, connection: connection.id }),
@@ -963,11 +982,12 @@ export class HostRuntimeController {
 
   private async performUpdateHost(host: HostProfile, updateVersion: number): Promise<void> {
     const passwordChanged = this.host.password !== host.password;
+    const oidcChanged = !hostOidcConfigEquals(this.host.oidc, host.oidc);
     const connectionsChanged = !equal(this.host.connections, host.connections);
     const preferredChanged =
       this.host.preferredConnectionId !== host.preferredConnectionId &&
       host.preferredConnectionId !== this.snapshot.activeConnectionId;
-    if (passwordChanged || connectionsChanged || preferredChanged) {
+    if (passwordChanged || oidcChanged || connectionsChanged || preferredChanged) {
       this.probeRequestVersion += 1;
       this.probeCycleInFlight = null;
       this.refusedConnectionIds.clear();
@@ -999,7 +1019,8 @@ export class HostRuntimeController {
         nextActiveConnection,
         this.activeClient,
       ) ||
-        passwordChanged)
+        passwordChanged ||
+        oidcChanged)
     ) {
       this.connectionLastProbedAt.delete(activeConnectionId);
       await this.switchToConnection({
@@ -2233,6 +2254,7 @@ export class HostRuntimeStore {
   private async runBoot(): Promise<void> {
     const override = readConfiguredLocalDaemonOverride();
     await this.loadRegistry();
+    await this.completePendingOidcSignInIfPresent();
 
     let isE2E: string | null = null;
     try {
@@ -2262,6 +2284,34 @@ export class HostRuntimeStore {
       this.bootstrapConfiguredOverride(override);
     } else {
       await this.bootstrapDefaultLocalhost();
+    }
+  }
+
+  private async completePendingOidcSignInIfPresent(): Promise<void> {
+    try {
+      const result = await consumeOidcCallbackIfPresent();
+      if (!result) return;
+      if (!result.ok) {
+        console.warn("[HostRuntime] OIDC sign-in callback failed:", result.error);
+        return;
+      }
+      const pendingHost = result.pendingHost;
+      if (!pendingHost) return;
+      if (
+        pendingHost.serverId &&
+        this.hosts.some((host) => host.serverId === pendingHost.serverId)
+      ) {
+        await this.setHostOidcConfig(pendingHost.serverId, result.oidc);
+        await this.runProbeCycleNow(pendingHost.serverId, { clearRefusals: true });
+        return;
+      }
+      await this.probeAndUpsertDirectConnection({
+        endpoint: pendingHost.endpoint,
+        useTls: pendingHost.useTls,
+        oidc: result.oidc,
+      });
+    } catch (error) {
+      console.error("[HostRuntime] Failed to finalize OIDC sign-in callback", error);
     }
   }
 
@@ -2523,6 +2573,7 @@ export class HostRuntimeStore {
   async probeAndUpsertConnection(input: {
     connection: HostConnection;
     password?: string;
+    oidc?: HostOidcConfig;
     label?: string;
     timeoutMs?: number;
   }): Promise<{ profile: HostProfile; serverId: string; hostname: string | null }> {
@@ -2532,6 +2583,7 @@ export class HostRuntimeStore {
     const probeHost: HostProfile = {
       serverId: "",
       ...(input.password ? { password: input.password } : {}),
+      ...(input.oidc ? { oidc: input.oidc } : {}),
       label: input.label ?? input.connection.id,
       appearance: defaultHostAppearance(),
       lifecycle: {},
@@ -2549,6 +2601,7 @@ export class HostRuntimeStore {
       serverId,
       label: input.label ?? hostname ?? undefined,
       password: input.password,
+      oidc: input.oidc,
       connection: input.connection,
       existingClient: client,
     });
@@ -2559,6 +2612,7 @@ export class HostRuntimeStore {
     endpoint: string;
     useTls?: boolean;
     password?: string;
+    oidc?: HostOidcConfig;
     label?: string;
   }): Promise<{ profile: HostProfile; serverId: string; hostname: string | null }> {
     const endpoint = normalizeHostPort(input.endpoint);
@@ -2566,6 +2620,7 @@ export class HostRuntimeStore {
     return this.probeAndUpsertConnection({
       label: input.label,
       password,
+      oidc: input.oidc,
       connection: {
         id: `direct:${endpoint}`,
         type: "directTcp",
@@ -2766,6 +2821,13 @@ export class HostRuntimeStore {
     });
   }
 
+  async setHostOidcConfig(serverId: string, oidc: HostOidcConfig | null): Promise<void> {
+    await this.updateHost(serverId, (host) => {
+      const { oidc: _previous, ...rest } = host;
+      return oidc ? { ...rest, oidc } : rest;
+    });
+  }
+
   async submitHostPassword(
     serverId: string,
     password: string,
@@ -2897,6 +2959,7 @@ export class HostRuntimeStore {
     serverId: string;
     label?: string;
     password?: string;
+    oidc?: HostOidcConfig;
     connection: HostConnection;
     preferConnection?: boolean;
     existingClient?: DaemonClient;
@@ -2909,6 +2972,7 @@ export class HostRuntimeStore {
       connection: input.connection,
       preferConnection: input.preferConnection,
       password: input.password,
+      oidc: input.oidc,
       now,
     });
     if (identityReplaced) {
@@ -3779,6 +3843,7 @@ export interface HostMutations {
     endpoint: string;
     useTls?: boolean;
     password?: string;
+    oidc?: HostOidcConfig;
     label?: string;
   }) => Promise<{ profile: HostProfile; serverId: string; hostname: string | null }>;
   probeAndUpsertRemoteSshConnection: (input: {
@@ -3791,6 +3856,7 @@ export interface HostMutations {
   beginLinkPairing: () => LinkPairing;
   renameHost: (serverId: string, label: string) => Promise<void>;
   setHostPassword: (serverId: string, password: string) => Promise<void>;
+  setHostOidcConfig: (serverId: string, oidc: HostOidcConfig | null) => Promise<void>;
   submitHostPassword: (serverId: string, password: string) => Promise<HostPasswordSubmissionResult>;
   setHostColor: (serverId: string, color: HostColor) => Promise<void>;
   setHostIcon: (serverId: string, icon: HostIcon | null) => Promise<void>;
@@ -3809,6 +3875,7 @@ export function useHostMutations(): HostMutations {
       beginLinkPairing: () => store.beginLinkPairing(),
       renameHost: (serverId, label) => store.renameHost(serverId, label),
       setHostPassword: (serverId, password) => store.setHostPassword(serverId, password),
+      setHostOidcConfig: (serverId, oidc) => store.setHostOidcConfig(serverId, oidc),
       submitHostPassword: (serverId, password) => store.submitHostPassword(serverId, password),
       setHostColor: (serverId, color) => store.setHostColor(serverId, color),
       setHostIcon: (serverId, icon) => store.setHostIcon(serverId, icon),

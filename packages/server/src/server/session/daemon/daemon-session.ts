@@ -24,6 +24,7 @@ import {
   DaemonPasswordError,
   type DaemonPasswordStatus,
 } from "../../auth/daemon-password-store.js";
+import { OidcSessionRefreshError } from "../../auth/oidc-verifier.js";
 import { PermissionCeilingError, type DaemonPermission } from "../../authorization/index.js";
 
 export interface DaemonRuntimeConfig {
@@ -83,6 +84,7 @@ export interface DaemonSessionOptions {
     password: string | null;
     currentPassword?: string;
   }) => Promise<{ passwordConfigured: boolean; disconnectedSessionCount: number }>;
+  refreshOidcAuth?: (source: object | undefined, token: string) => Promise<{ expiresAt: number }>;
   logger: pino.Logger;
   getPermissions: () => readonly DaemonPermission[];
   hubRelationships?: HubRelationshipManagement;
@@ -116,6 +118,7 @@ export class DaemonSession {
   private readonly observeConnectedClients: DaemonSessionOptions["observeConnectedClients"];
   private readonly getPasswordStatus: DaemonSessionOptions["getPasswordStatus"];
   private readonly setDaemonPassword: DaemonSessionOptions["setDaemonPassword"];
+  private readonly refreshOidcAuth: DaemonSessionOptions["refreshOidcAuth"];
   private readonly logger: pino.Logger;
   private readonly getPermissions: () => readonly DaemonPermission[];
   private readonly selfUpdate: DaemonSelfUpdateSessionController;
@@ -140,6 +143,7 @@ export class DaemonSession {
     this.observeConnectedClients = options.observeConnectedClients;
     this.getPasswordStatus = options.getPasswordStatus;
     this.setDaemonPassword = options.setDaemonPassword;
+    this.refreshOidcAuth = options.refreshOidcAuth;
     this.logger = options.logger;
     this.getPermissions = options.getPermissions;
     this.hubRelationships = options.hubRelationships ?? null;
@@ -448,6 +452,55 @@ export class DaemonSession {
       this.logger.error(
         { errorName: error instanceof Error ? error.name : "Error" },
         "Failed to update daemon password",
+      );
+      this.host.emit({
+        type: "rpc_error",
+        payload: {
+          requestId: msg.requestId,
+          requestType: msg.type,
+          error: error instanceof Error ? error.message : String(error),
+          code: "handler_error",
+        },
+      });
+    }
+  }
+
+  async handleRefreshOidcRequest(
+    msg: Extract<SessionInboundMessage, { type: "daemon.auth.oidc.refresh.request" }>,
+    source?: object,
+  ): Promise<void> {
+    try {
+      if (!this.refreshOidcAuth) {
+        throw new OidcSessionRefreshError(
+          "oidc_not_configured",
+          "OIDC authentication is not configured",
+        );
+      }
+      const result = await this.refreshOidcAuth(source, msg.token);
+      this.host.emit({
+        type: "daemon.auth.oidc.refresh.response",
+        payload: {
+          requestId: msg.requestId,
+          expiresAt: result.expiresAt,
+        },
+      });
+    } catch (error) {
+      if (error instanceof OidcSessionRefreshError) {
+        this.host.emit({
+          type: "rpc_error",
+          payload: {
+            requestId: msg.requestId,
+            requestType: msg.type,
+            error: error.message,
+            code: error.code,
+          },
+        });
+        return;
+      }
+      // Never log raw OIDC tokens on failure.
+      this.logger.error(
+        { errorName: error instanceof Error ? error.name : "Error" },
+        "Failed to refresh OIDC session token",
       );
       this.host.emit({
         type: "rpc_error",

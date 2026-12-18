@@ -1,6 +1,13 @@
 import { compare, hash, hashSync } from "bcryptjs";
-import type { RequestHandler } from "express";
+import type { Request, RequestHandler } from "express";
+import { OIDC_PROTECTED_RESOURCE_PATH } from "@getpaseo/protocol/oidc-auth";
 import type { DaemonPasswordStore } from "./auth/daemon-password-store.js";
+import type {
+  DaemonOidcAuthConfig,
+  OidcJwtVerifier,
+  VerifiedOidcIdentity,
+} from "./auth/oidc-verifier.js";
+import type { OidcWsTicketStore } from "./auth/ws-ticket-store.js";
 import { isOwnerSocket } from "./owner-ipc.js";
 
 export const DAEMON_PASSWORD_BCRYPT_COST = 12;
@@ -11,12 +18,23 @@ export interface DaemonPasswordVerification {
   throttled: boolean;
 }
 
+export interface DaemonOidcRuntimeAuth {
+  readonly verifier: OidcJwtVerifier;
+  readonly ticketStore: OidcWsTicketStore;
+}
+
 export interface DaemonAuthConfig {
   password?: string;
   managedByEnv?: boolean;
   passwordStore?: DaemonPasswordStore;
   getPasswordHash?: () => string | undefined;
   verifyPassword?: (token: string) => Promise<DaemonPasswordVerification>;
+  oidcConfig?: DaemonOidcAuthConfig;
+  oidc?: DaemonOidcRuntimeAuth;
+}
+
+export interface OidcAuthenticatedRequest extends Request {
+  oidcIdentity?: VerifiedOidcIdentity;
 }
 
 export interface BearerAuthRejectContext {
@@ -108,13 +126,29 @@ export function extractWsBearerToken(protocol: string | null): string | null {
   return segments.slice(2).join(".");
 }
 
+export function buildRequestOrigin(req: Request): string {
+  const protoHeader = req.header("x-forwarded-proto");
+  const proto =
+    typeof protoHeader === "string" && protoHeader.trim().length > 0
+      ? protoHeader.split(",")[0]?.trim() || req.protocol
+      : req.protocol;
+  const host =
+    req.header("x-forwarded-host")?.split(",")[0]?.trim() || req.header("host") || "localhost";
+  return `${proto}://${host}`;
+}
+
 export function createRequireBearerMiddleware(
   auth: DaemonAuthConfig | undefined,
   onReject?: (context: BearerAuthRejectContext) => void,
 ): RequestHandler {
   return (req, res, next) => {
     const password = resolveDaemonPasswordHash(auth);
-    if (!password || isOwnerSocket(req.socket) || shouldBypassBearerAuth(req.method, req.path)) {
+    const oidc = auth?.oidc;
+    if (
+      (!password && !oidc) ||
+      isOwnerSocket(req.socket) ||
+      shouldBypassBearerAuth(req.method, req.path)
+    ) {
       next();
       return;
     }
@@ -122,22 +156,42 @@ export function createRequireBearerMiddleware(
     void (async () => {
       try {
         const token = extractHttpBearerToken(req.header("authorization"));
-        const verification = await verifyDaemonPasswordToken(auth, token);
-        if (!verification.ok) {
-          onReject?.({
-            path: req.path,
-            method: req.method,
-            hasToken: token !== null,
-          });
-          if (verification.throttled) {
-            res.status(429).json({ error: "Too many authentication attempts" });
-          } else {
-            res.status(401).json({ error: "Unauthorized" });
+        if (oidc && token !== null) {
+          const oidcResult = await oidc.verifier.verifyToken(token);
+          if (oidcResult.ok) {
+            (req as OidcAuthenticatedRequest).oidcIdentity = oidcResult.identity;
+            next();
+            return;
           }
-          return;
         }
 
-        next();
+        if (password) {
+          const verification = await verifyDaemonPasswordToken(auth, token);
+          if (verification.ok) {
+            next();
+            return;
+          }
+          if (verification.throttled) {
+            onReject?.({
+              path: req.path,
+              method: req.method,
+              hasToken: token !== null,
+            });
+            res.status(429).json({ error: "Too many authentication attempts" });
+            return;
+          }
+        }
+
+        onReject?.({
+          path: req.path,
+          method: req.method,
+          hasToken: token !== null,
+        });
+        if (oidc) {
+          const metadataUrl = `${buildRequestOrigin(req)}${OIDC_PROTECTED_RESOURCE_PATH}`;
+          res.setHeader("WWW-Authenticate", `Bearer resource_metadata="${metadataUrl}"`);
+        }
+        res.status(401).json({ error: "Unauthorized" });
       } catch (error) {
         next(error);
       }
@@ -145,7 +199,11 @@ export function createRequireBearerMiddleware(
   };
 }
 
-const SELF_AUTHENTICATING_ROUTES = new Set(["/api/files/download", "/_internal/mcp/agents"]);
+const SELF_AUTHENTICATING_ROUTES = new Set([
+  "/api/files/download",
+  "/_internal/mcp/agents",
+  OIDC_PROTECTED_RESOURCE_PATH,
+]);
 
 function isBearerFreeRoute(path: string): boolean {
   return path === "/api/health" || SELF_AUTHENTICATING_ROUTES.has(path);

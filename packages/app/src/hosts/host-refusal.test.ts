@@ -4,6 +4,7 @@ import { en } from "@/i18n/resources/en";
 import {
   SUPPORTED_CREDENTIAL_KINDS,
   getHostRefusalActionLabel,
+  isOidcRefusal,
   isPasswordRefusal,
   resolveHostRefusal,
 } from "./host-refusal";
@@ -221,8 +222,55 @@ describe("resolveHostRefusal", () => {
     });
   });
 
+  it("offers SSO sign-in for OIDC refusals when oidc is supported", () => {
+    const oidcOnly = resolveHostRefusal({
+      rejection: {
+        reason: "oidc_required",
+        accepts: ["oidc"],
+      },
+      hostName: "PBA",
+      t,
+      supportedCredentials: ["password", "oidc"],
+    });
+    expect(oidcOnly).toEqual({
+      title: "Sign in required",
+      description: "Sign in with single sign-on to connect to this host.",
+      hostMessage: null,
+      shortStatus: "Sign in required",
+      primaryAction: { kind: "sign_in_oidc" },
+    });
+
+    const oidcWithPasswordFallback = resolveHostRefusal({
+      rejection: {
+        reason: "oidc_token_expired",
+        accepts: ["oidc", "password"],
+      },
+      hostName: "PBA",
+      t,
+      supportedCredentials: ["password", "oidc"],
+    });
+    expect(oidcWithPasswordFallback).toEqual({
+      title: "Session expired",
+      description: "Your single sign-on session expired. Sign in again to reconnect.",
+      hostMessage: null,
+      shortStatus: "Sign in required",
+      primaryAction: { kind: "sign_in_oidc" },
+      secondaryAction: { kind: "enter_password" },
+    });
+    expect(
+      isOidcRefusal({ reason: "oidc_required", accepts: ["oidc"] }, ["password", "oidc"]),
+    ).toBe(true);
+    expect(
+      isPasswordRefusal({ reason: "oidc_required", accepts: ["oidc", "password"] }, [
+        "password",
+        "oidc",
+      ]),
+    ).toBe(false);
+  });
+
   it("maps every HostRefusalAction to a localized label", () => {
     expect(getHostRefusalActionLabel({ kind: "enter_password" }, t)).toBe("Enter password");
+    expect(getHostRefusalActionLabel({ kind: "sign_in_oidc" }, t)).toBe("Sign in with SSO");
     expect(getHostRefusalActionLabel({ kind: "pair_link" }, t)).toBe("Paste pairing link");
     expect(getHostRefusalActionLabel({ kind: "scan_qr" }, t)).toBe("Scan QR code");
     expect(getHostRefusalActionLabel({ kind: "update_app" }, t)).toBe("Check for updates");

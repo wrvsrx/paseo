@@ -2300,6 +2300,18 @@ export const ar: TranslationResources = {
       title: "كلمة مرور غير صحيحة",
       description: "رفض هذا المضيف كلمة المرور المحفوظة.",
     },
+    oidcRequired: {
+      title: "تسجيل الدخول مطلوب",
+      description: "سجّل الدخول عبر تسجيل الدخول الموحّد (SSO) للاتصال بهذا المضيف.",
+    },
+    oidcSessionExpired: {
+      title: "انتهت الجلسة",
+      description: "انتهت صلاحية جلسة تسجيل الدخول الموحّد. سجّل الدخول مجددًا لإعادة الاتصال.",
+    },
+    oidcInvalid: {
+      title: "تم رفض تسجيل الدخول",
+      description: "رفض هذا المضيف بيانات اعتماد تسجيل الدخول الموحّد. سجّل الدخول مجددًا.",
+    },
     updateRequired: {
       title: "حدّث Paseo للاتصال",
       incompatibleDescription: "يتطلب هذا المضيف إصدارًا أحدث من Paseo.",
@@ -2316,12 +2328,14 @@ export const ar: TranslationResources = {
     messageFromHost: "رسالة من {{hostName}}: «{{message}}»",
     shortStatus: {
       passwordRequired: "كلمة المرور مطلوبة",
+      signInRequired: "تسجيل الدخول مطلوب",
       updateRequired: "التحديث مطلوب",
       pairingRequired: "الإقران مطلوب",
       refused: "مرفوض",
     },
     actions: {
       enterPassword: "إدخال كلمة المرور",
+      signInWithSso: "تسجيل الدخول عبر SSO",
       pairLink: "لصق رابط الإقران",
       scanQr: "مسح رمز QR",
       checkForUpdates: "التحقق من التحديثات",

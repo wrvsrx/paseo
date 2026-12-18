@@ -2247,6 +2247,18 @@ export const zhCN: TranslationResources = {
       title: "密码错误",
       description: "已保存的密码被此主机拒绝。",
     },
+    oidcRequired: {
+      title: "需要登录",
+      description: "请使用单点登录（SSO）以连接此主机。",
+    },
+    oidcSessionExpired: {
+      title: "登录已过期",
+      description: "单点登录会话已过期，请重新登录以恢复连接。",
+    },
+    oidcInvalid: {
+      title: "登录凭据被拒绝",
+      description: "此主机拒绝了你的单点登录凭据，请重新登录。",
+    },
     updateRequired: {
       title: "更新 Paseo 以连接",
       incompatibleDescription: "此主机需要更新版本的 Paseo。",
@@ -2263,12 +2275,14 @@ export const zhCN: TranslationResources = {
     messageFromHost: "来自 {{hostName}} 的消息：“{{message}}”",
     shortStatus: {
       passwordRequired: "需要密码",
+      signInRequired: "需要登录",
       updateRequired: "需要更新",
       pairingRequired: "需要配对",
       refused: "已拒绝",
     },
     actions: {
       enterPassword: "输入密码",
+      signInWithSso: "使用 SSO 登录",
       pairLink: "粘贴配对链接",
       scanQr: "扫描二维码",
       checkForUpdates: "检查更新",

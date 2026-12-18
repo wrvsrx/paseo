@@ -2341,6 +2341,18 @@ export const fr: TranslationResources = {
       title: "Mot de passe incorrect",
       description: "Le mot de passe enregistré a été refusé par cet hôte.",
     },
+    oidcRequired: {
+      title: "Connexion requise",
+      description: "Connectez-vous via l'authentification unique (SSO) pour accéder à cet hôte.",
+    },
+    oidcSessionExpired: {
+      title: "Session expirée",
+      description: "Votre session SSO a expiré. Reconnectez-vous pour rétablir la connexion.",
+    },
+    oidcInvalid: {
+      title: "Connexion refusée",
+      description: "Cet hôte a refusé vos identifiants SSO. Veuillez vous reconnecter.",
+    },
     updateRequired: {
       title: "Mettez à jour Paseo pour vous connecter",
       incompatibleDescription: "Cet hôte nécessite une version plus récente de Paseo.",
@@ -2358,12 +2370,14 @@ export const fr: TranslationResources = {
     messageFromHost: "Message de {{hostName}} : « {{message}} »",
     shortStatus: {
       passwordRequired: "Mot de passe requis",
+      signInRequired: "Connexion requise",
       updateRequired: "Mise à jour requise",
       pairingRequired: "Appairage requis",
       refused: "Refusé",
     },
     actions: {
       enterPassword: "Saisir le mot de passe",
+      signInWithSso: "Se connecter avec SSO",
       pairLink: "Coller le lien d'appairage",
       scanQr: "Scanner le code QR",
       checkForUpdates: "Rechercher des mises à jour",

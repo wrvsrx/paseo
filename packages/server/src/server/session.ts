@@ -754,6 +754,7 @@ export interface SessionOptions {
     password: string | null;
     currentPassword?: string;
   }) => Promise<{ passwordConfigured: boolean; disconnectedSessionCount: number }>;
+  refreshOidcAuth?: (source: object | undefined, token: string) => Promise<{ expiresAt: number }>;
 }
 
 export type SessionLifecycleIntent =
@@ -1526,6 +1527,7 @@ export class Session {
       observeConnectedClients: options.observeConnectedClients,
       getPasswordStatus: options.getPasswordStatus,
       setDaemonPassword: options.setDaemonPassword,
+      refreshOidcAuth: options.refreshOidcAuth,
       getObservationMetrics: () => ({
         Registrations: this.delivery.registrationCount,
         "Source registrations": this.delivery.sourceRegistrationCount(),
@@ -4104,6 +4106,8 @@ export class Session {
         return this.daemonSession.handleConfigReloadRequest(msg);
       case "daemon.auth.password.set.request":
         return this.daemonSession.handleSetPasswordRequest(msg);
+      case "daemon.auth.oidc.refresh.request":
+        return this.daemonSession.handleRefreshOidcRequest(msg, source);
       case "hub.management.daemon.connect.request":
       case "hub.management.daemon.get_status.request":
       case "hub.management.daemon.disconnect.request":

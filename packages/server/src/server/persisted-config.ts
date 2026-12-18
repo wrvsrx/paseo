@@ -94,9 +94,25 @@ const BcryptHashSchema = z.string().regex(/^\$2[aby]\$\d{2}\$[./A-Za-z0-9]{53}$/
   message: "Expected a bcrypt hash",
 });
 
+const DaemonOidcAuthSchema = z
+  .object({
+    enabled: z.boolean().optional(),
+    issuer: z.url().optional(),
+    clientId: z.string().min(1).optional(),
+    audience: z.string().min(1).optional(),
+    scopes: z.array(z.string().min(1)).optional(),
+    allowedEmails: z.array(z.string().min(1)).optional(),
+    allowedSubjects: z.array(z.string().min(1)).optional(),
+    allowedGroups: z.array(z.string().min(1)).optional(),
+    groupsClaim: z.string().min(1).optional(),
+    clockSkewSeconds: z.number().int().min(0).max(300).optional(),
+  })
+  .strict();
+
 const DaemonAuthSchema = z
   .object({
     password: BcryptHashSchema.optional(),
+    oidc: DaemonOidcAuthSchema.optional(),
   })
   .strict();
 

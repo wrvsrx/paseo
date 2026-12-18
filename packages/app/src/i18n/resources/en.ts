@@ -2299,6 +2299,19 @@ export const en = {
       title: "Incorrect password",
       description: "The saved password was rejected by this host.",
     },
+    oidcRequired: {
+      title: "Sign in required",
+      description: "Sign in with single sign-on to connect to this host.",
+    },
+    oidcSessionExpired: {
+      title: "Session expired",
+      description: "Your single sign-on session expired. Sign in again to reconnect.",
+    },
+    oidcInvalid: {
+      title: "Sign-in rejected",
+      description:
+        "This host rejected your single sign-on credentials. Sign in again to reconnect.",
+    },
     updateRequired: {
       title: "Update Paseo to connect",
       incompatibleDescription: "This host requires a newer version of Paseo.",
@@ -2316,12 +2329,14 @@ export const en = {
     messageFromHost: "Message from {{hostName}}: “{{message}}”",
     shortStatus: {
       passwordRequired: "Password required",
+      signInRequired: "Sign in required",
       updateRequired: "Update required",
       pairingRequired: "Pairing required",
       refused: "Refused",
     },
     actions: {
       enterPassword: "Enter password",
+      signInWithSso: "Sign in with SSO",
       pairLink: "Paste pairing link",
       scanQr: "Scan QR code",
       checkForUpdates: "Check for updates",

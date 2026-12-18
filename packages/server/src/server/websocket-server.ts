@@ -113,6 +113,17 @@ import { WorkspaceArchiveOperations } from "./workspace-archive-operations.js";
 import type { WorkspaceArchiveFactory } from "./workspace-archive/index.js";
 import { ProjectIconStore } from "../utils/project-custom-icon.js";
 
+function resolveOidcRuntimeAuth(
+  auth: DaemonAuthConfig | undefined,
+): DaemonOidcRuntimeAuth | undefined {
+  if (auth?.oidc) return auth.oidc;
+  if (!auth?.oidcConfig?.enabled) return undefined;
+  return {
+    verifier: new OidcJwtVerifier({ config: auth.oidcConfig }),
+    ticketStore: new OidcWsTicketStore(),
+  };
+}
+
 function resolveWorkspaceArchiveOperations(
   operations: WorkspaceArchiveOperations | undefined,
 ): WorkspaceArchiveOperations {
@@ -175,12 +186,20 @@ import {
 import { createGitHubService } from "../services/github-service.js";
 import type { ForgeService } from "../services/forge-service.js";
 import {
+  extractWsTicketFromProtocol,
+  extractWsTicketProtocol,
+  type OidcAuthChallengeMetadata,
+} from "@getpaseo/protocol/oidc-auth";
+import {
   extractHttpBearerToken,
   extractWsBearerProtocol,
   extractWsBearerToken,
   type DaemonAuthConfig,
+  type DaemonOidcRuntimeAuth,
 } from "./auth.js";
 import { DaemonPasswordStore } from "./auth/daemon-password-store.js";
+import { OidcJwtVerifier, OidcSessionRefreshError } from "./auth/oidc-verifier.js";
+import { OidcWsTicketStore } from "./auth/ws-ticket-store.js";
 import { isOwnerSocket } from "./owner-ipc.js";
 import { resolveSessionAdmission } from "./session-admission-auth.js";
 import {
@@ -228,6 +247,7 @@ export interface ExternalSocketMetadata {
 export type SessionAuthMethod =
   | "local_credential"
   | "password"
+  | "oidc"
   | "unprotected"
   | "header_bearer"
   | "hub"
@@ -237,6 +257,8 @@ export interface SessionAdmission {
   principalId: string;
   permissions: readonly DaemonPermission[];
   authMethod?: SessionAuthMethod;
+  oidcSubject?: string;
+  authExpiresAt?: number;
   hubExecutionAgents?: HubExecutionAgents;
 }
 
@@ -646,6 +668,7 @@ interface SocketSessionOptions {
   getSessionIdForTunnel?: () => string | undefined;
   getPasswordStatus?: SessionOptions["getPasswordStatus"];
   setDaemonPassword?: SessionOptions["setDaemonPassword"];
+  refreshOidcAuth?: SessionOptions["refreshOidcAuth"];
 }
 
 interface ClosePhysicalSocketParams {
@@ -682,6 +705,7 @@ export interface HelloRejectionSpec {
   readonly reason: string;
   readonly accepts?: readonly string[];
   readonly message?: string;
+  readonly oidc?: OidcAuthChallengeMetadata;
 }
 
 const KNOWN_HELLO_REJECTED_REASON_SET = new Set<string>(KNOWN_HELLO_REJECTED_REASONS);
@@ -697,6 +721,7 @@ export function formatHelloRejectedFrame(
       reason: rejection.reason,
       accepts,
       ...(rejection.message ? { message: rejection.message } : {}),
+      ...(rejection.oidc ? { oidc: rejection.oidc } : {}),
     };
   }
   // Older clients discard unknown frames, then use the close code and reason.
@@ -729,6 +754,12 @@ function closeReasonForHelloRejection(reason: string): string {
       return "Password required";
     case "incorrect_password":
       return "Incorrect password";
+    case "oidc_required":
+      return "OIDC sign-in required";
+    case "oidc_token_expired":
+      return "OIDC session expired";
+    case "oidc_token_invalid":
+      return "Invalid OIDC credentials";
     case "incompatible_protocol":
       return "Incompatible protocol version";
     default:
@@ -822,6 +853,11 @@ export class VoiceAssistantWebSocketServer {
     return createToolHosts(this.connectedHosts, permissions);
   }
   private readonly passwordStore: DaemonPasswordStore;
+  private readonly oidcAuth: DaemonOidcRuntimeAuth | undefined;
+  private readonly socketOidcExpiry = new Map<
+    WebSocketLike,
+    { expiresAt: number; subject: string }
+  >();
   private readonly worktreesRoot: string | undefined;
   private readonly daemonConfigStore: DaemonConfigStore;
   private readonly pushNotifications: PushNotifications;
@@ -1134,6 +1170,7 @@ export class VoiceAssistantWebSocketServer {
       logger: logger.child({ module: "connected-hosts" }),
     });
     this.passwordStore = this.resolvePasswordStore(auth, daemonConfigStore);
+    this.oidcAuth = resolveOidcRuntimeAuth(auth);
     this.daemonConfigStore = daemonConfigStore;
     this.unsubscribePasswordChange = this.bindPasswordReloadListener();
     this.mcpBaseUrl = mcpBaseUrl;
@@ -1254,7 +1291,11 @@ export class VoiceAssistantWebSocketServer {
       path: "/ws",
       maxPayload: MAX_WEBSOCKET_MESSAGE_BYTES,
       handleProtocols: (protocols) =>
-        selectWebSocketProtocol(protocols, this.passwordStore.getPasswordHash()),
+        selectWebSocketProtocol(
+          protocols,
+          this.passwordStore.getPasswordHash(),
+          Boolean(this.oidcAuth),
+        ),
       verifyClient: ({ req }, callback) => {
         this.verifyWsUpgrade(
           req,
@@ -1290,9 +1331,32 @@ export class VoiceAssistantWebSocketServer {
           logMessage: "Closing physical WebSocket with expired application lease",
         });
       }
+      this.enforceOidcExpirations();
     }, APPLICATION_SOCKET_LEASE_CHECK_INTERVAL_MS);
     this.applicationSocketLeaseInterval = interval;
     (interval as unknown as { unref?: () => void }).unref?.();
+  }
+
+  public enforceOidcExpirations(now: number = Date.now()): void {
+    for (const [ws, entry] of Array.from(this.socketOidcExpiry.entries())) {
+      if (now <= entry.expiresAt) {
+        continue;
+      }
+      this.socketOidcExpiry.delete(ws);
+      const identity = this.socketIdentities.get(ws);
+      this.logger.info(
+        {
+          ...(identity ? toConnectionLogFields(identity) : {}),
+          expiresAt: entry.expiresAt,
+        },
+        "Closing WebSocket after OIDC session expiration",
+      );
+      try {
+        ws.close(WS_CLOSE_DAEMON_AUTH_FAILED, "OIDC session expired");
+      } catch {
+        // Ignore close errors on already-closing sockets.
+      }
+    }
   }
 
   // Main-loop stall visibility: terminal frames and agent traffic share one event
@@ -1350,16 +1414,59 @@ export class VoiceAssistantWebSocketServer {
     ws.pause();
     try {
       // COMPAT(headerAuth): added in v0.9.1, remove after 2027-03-24.
-      const protocol = extractWsBearerProtocol(request.headers["sec-websocket-protocol"]);
-      const token =
-        extractHttpBearerToken(request.headers.authorization) ?? extractWsBearerToken(protocol);
+      const protocolHeader = request.headers["sec-websocket-protocol"];
+      const wsTicketProtocol = extractWsTicketProtocol(protocolHeader);
+      const wsTicket = extractWsTicketFromProtocol(wsTicketProtocol);
+      const bearerProtocol = extractWsBearerProtocol(protocolHeader);
+      const httpBearerToken = extractHttpBearerToken(request.headers.authorization);
+      const token = httpBearerToken ?? extractWsBearerToken(bearerProtocol);
       const hasHeaderCredential = token !== null;
       const password = this.passwordStore.getPasswordHash();
       const versionBefore = this.passwordStore.getVersion();
       let preAdmitted: SessionAdmission | null = null;
       if (isOwnerSocket(request.socket)) {
         preAdmitted = { ...OWNER_SESSION_ADMISSION, authMethod: "local_credential" };
-      } else if (password && hasHeaderCredential) {
+      } else if (this.oidcAuth && wsTicket !== null) {
+        const requestMetadata = extractSocketRequestMetadata(request);
+        const consumed = this.oidcAuth.ticketStore.consume(wsTicket);
+        if (!consumed) {
+          this.logger.warn(
+            { ...requestMetadata, hasTicket: true },
+            "Rejected WebSocket connection with invalid or expired OIDC ticket",
+          );
+          ws.close(WS_CLOSE_DAEMON_AUTH_FAILED, "OIDC ticket invalid or expired");
+          return;
+        }
+        preAdmitted = {
+          principalId: consumed.identity.principalId,
+          permissions: OWNER_PERMISSIONS,
+          authMethod: "oidc",
+          oidcSubject: consumed.identity.subject,
+          authExpiresAt: consumed.identity.expiresAt,
+        };
+      } else if (this.oidcAuth && httpBearerToken !== null) {
+        const requestMetadata = extractSocketRequestMetadata(request);
+        const verified = await this.oidcAuth.verifier.verifyToken(httpBearerToken);
+        if (verified.ok) {
+          preAdmitted = {
+            principalId: verified.identity.principalId,
+            permissions: OWNER_PERMISSIONS,
+            authMethod: "oidc",
+            oidcSubject: verified.identity.subject,
+            authExpiresAt: verified.identity.expiresAt,
+          };
+        } else if (!password) {
+          const reason =
+            verified.reason === "expired" ? "OIDC session expired" : "Invalid OIDC credentials";
+          this.logger.warn(
+            { ...requestMetadata, hasToken: true, reason: verified.reason },
+            "Rejected WebSocket connection with invalid OIDC bearer token",
+          );
+          ws.close(WS_CLOSE_DAEMON_AUTH_FAILED, reason);
+          return;
+        }
+      }
+      if (!preAdmitted && password && hasHeaderCredential) {
         const requestMetadata = extractSocketRequestMetadata(request);
         const verification = await this.passwordStore.verify(token);
         if (!verification.ok) {
@@ -2029,6 +2136,8 @@ export class VoiceAssistantWebSocketServer {
         }
         return this.handleSessionSetDaemonPassword(connection, input);
       },
+      refreshOidcAuth: (source, token) =>
+        this.handleSessionRefreshOidcAuth(source as WebSocketLike | undefined, token),
       onMessage: (msg) => {
         if (!connection) {
           return;
@@ -2232,6 +2341,7 @@ export class VoiceAssistantWebSocketServer {
       observeConnectedClients: options.observeConnectedClients,
       getPasswordStatus: options.getPasswordStatus,
       setDaemonPassword: options.setDaemonPassword,
+      refreshOidcAuth: options.refreshOidcAuth,
     });
   }
 
@@ -2378,6 +2488,7 @@ export class VoiceAssistantWebSocketServer {
       return;
     }
 
+    this.recordSocketOidcExpiry(ws, admitted);
     const connectionLogger = pending.connectionLogger.child({ clientId });
     this.incrementRuntimeCounter("helloNew");
     const connection = this.createSessionConnection({
@@ -2438,6 +2549,32 @@ export class VoiceAssistantWebSocketServer {
     });
   }
 
+  private buildAuthChallengeAccepts(): string[] {
+    const accepts: string[] = [];
+    if (this.oidcAuth) {
+      accepts.push("oidc");
+    }
+    if (this.passwordStore.getPasswordHash()) {
+      accepts.push("password");
+    }
+    return accepts;
+  }
+
+  private recordSocketOidcExpiry(ws: WebSocketLike, admission: SessionAdmission | null): void {
+    if (
+      admission?.authMethod === "oidc" &&
+      admission.authExpiresAt !== undefined &&
+      admission.oidcSubject
+    ) {
+      this.socketOidcExpiry.set(ws, {
+        expiresAt: admission.authExpiresAt,
+        subject: admission.oidcSubject,
+      });
+    } else {
+      this.socketOidcExpiry.delete(ws);
+    }
+  }
+
   private async admitPendingHello(
     ws: WebSocketLike,
     message: WSHelloMessage,
@@ -2450,6 +2587,7 @@ export class VoiceAssistantWebSocketServer {
         credential: message.auth,
         passwordHash: this.passwordStore.getPasswordHash(),
         verifyPassword: (candidate) => this.passwordStore.verify(candidate),
+        oidc: this.oidcAuth,
       });
       if (this.pendingConnections.get(ws) !== pending) return false;
       if ("rejection" in resolved) {
@@ -2459,7 +2597,8 @@ export class VoiceAssistantWebSocketServer {
         } else {
           await this.rejectHello(ws, message, {
             reason: resolved.rejection,
-            accepts: ["password"],
+            accepts: this.buildAuthChallengeAccepts(),
+            ...(this.oidcAuth ? { oidc: this.oidcAuth.verifier.getChallengeMetadata() } : {}),
           });
         }
         return false;
@@ -2467,13 +2606,15 @@ export class VoiceAssistantWebSocketServer {
       if (
         resolved.admission.authMethod !== "local_credential" &&
         resolved.admission.authMethod !== "hub" &&
+        resolved.admission.authMethod !== "oidc" &&
         this.passwordStore.getVersion() !== versionBefore &&
         this.passwordStore.getPasswordHash()
       ) {
         this.clearPendingConnection(ws);
         await this.rejectHello(ws, message, {
           reason: message.auth ? "incorrect_password" : "password_required",
-          accepts: ["password"],
+          accepts: this.buildAuthChallengeAccepts(),
+          ...(this.oidcAuth ? { oidc: this.oidcAuth.verifier.getChallengeMetadata() } : {}),
         });
         return false;
       }
@@ -2484,8 +2625,9 @@ export class VoiceAssistantWebSocketServer {
       if (this.pendingConnections.get(ws) === pending) {
         this.clearPendingConnection(ws);
         await this.rejectHello(ws, message, {
-          reason: "incorrect_password",
-          accepts: ["password"],
+          reason: this.oidcAuth ? "oidc_token_invalid" : "incorrect_password",
+          accepts: this.buildAuthChallengeAccepts(),
+          ...(this.oidcAuth ? { oidc: this.oidcAuth.verifier.getChallengeMetadata() } : {}),
         });
       }
       return false;
@@ -2569,6 +2711,7 @@ export class VoiceAssistantWebSocketServer {
       existing.clientCapabilities = newClientCapabilities;
     }
     existing.sockets.add(ws);
+    this.recordSocketOidcExpiry(ws, pending.admission);
     this.sessions.set(ws, existing);
     pending.identity.sessionId = existing.session.getSessionId();
     this.sendHelloResponse(ws, existing, message);
@@ -2615,11 +2758,14 @@ export class VoiceAssistantWebSocketServer {
       desktopManaged: this.daemonRuntimeConfig?.desktopManaged === true,
       passwordConfigured: passwordStatus.configured,
       passwordManagedByEnv: passwordStatus.managedByEnv,
+      oidcConfigured: Boolean(this.oidcAuth),
       localCredentialAuth: connection.authMethod === "local_credential",
       ...(this.serverCapabilities ? { capabilities: this.serverCapabilities } : {}),
       features: {
         connectedHosts: true,
         hostMultiplexing: true,
+        // COMPAT(oidcAuth): added for direct OIDC auth.
+        oidcAuth: true,
         // COMPAT(relayProtectedSecurity): added in v0.13.0, remove gate after 2027-04-21.
         relayProtectedSecurity: true,
         usageSetting: true,
@@ -2973,6 +3119,49 @@ export class VoiceAssistantWebSocketServer {
     };
   }
 
+  private async handleSessionRefreshOidcAuth(
+    ws: WebSocketLike | undefined,
+    token: string,
+  ): Promise<{ expiresAt: number }> {
+    if (!this.oidcAuth) {
+      throw new OidcSessionRefreshError(
+        "oidc_not_configured",
+        "OIDC authentication is not configured",
+      );
+    }
+    if (!ws) {
+      throw new OidcSessionRefreshError(
+        "oidc_session_required",
+        "OIDC refresh requires an active WebSocket connection",
+      );
+    }
+    const existing = this.socketOidcExpiry.get(ws);
+    if (!existing) {
+      throw new OidcSessionRefreshError(
+        "oidc_session_required",
+        "Current connection was not authenticated with OIDC",
+      );
+    }
+    const verified = await this.oidcAuth.verifier.verifyToken(token);
+    if (!verified.ok) {
+      throw new OidcSessionRefreshError(
+        verified.reason === "expired" ? "oidc_token_expired" : "oidc_token_invalid",
+        verified.message,
+      );
+    }
+    if (verified.identity.subject !== existing.subject) {
+      throw new OidcSessionRefreshError(
+        "oidc_subject_mismatch",
+        "Refreshed OIDC token subject does not match the active session",
+      );
+    }
+    this.socketOidcExpiry.set(ws, {
+      expiresAt: verified.identity.expiresAt,
+      subject: existing.subject,
+    });
+    return { expiresAt: verified.identity.expiresAt };
+  }
+
   private resolvePasswordStore(
     auth: DaemonAuthConfig | undefined,
     daemonConfigStore: DaemonConfigStore,
@@ -3033,6 +3222,7 @@ export class VoiceAssistantWebSocketServer {
       if (
         pending.admission?.authMethod === "local_credential" ||
         pending.admission?.authMethod === "hub" ||
+        pending.admission?.authMethod === "oidc" ||
         this.pluginSocketIds.has(ws)
       ) {
         continue;
@@ -3056,6 +3246,7 @@ export class VoiceAssistantWebSocketServer {
       connection.session.getSessionId() === exceptSessionId ||
       connection.authMethod === "local_credential" ||
       connection.authMethod === "hub" ||
+      connection.authMethod === "oidc" ||
       connection.lifecycle === "ephemeral-plugin"
     );
   }
@@ -3148,6 +3339,7 @@ export class VoiceAssistantWebSocketServer {
   }
 
   private async detachSocket(ws: WebSocketLike, details: SocketDetachDetails): Promise<void> {
+    this.socketOidcExpiry.delete(ws);
     this.hostLinks.get(ws)?.close();
     this.hostLinks.delete(ws);
 
@@ -3649,6 +3841,16 @@ export class VoiceAssistantWebSocketServer {
       await activeConnection.session.delivery.request(ws, message.message, () =>
         link.dispatch(message.message),
       );
+      return;
+    }
+    const oidcExpiry = this.socketOidcExpiry.get(ws);
+    if (oidcExpiry && Date.now() > oidcExpiry.expiresAt) {
+      this.socketOidcExpiry.delete(ws);
+      try {
+        ws.close(WS_CLOSE_DAEMON_AUTH_FAILED, "OIDC session expired");
+      } catch {
+        // Ignore close errors on already-closing sockets.
+      }
       return;
     }
     this.recordInboundSessionRequestType(message.message.type);
@@ -4463,15 +4665,27 @@ export function isWebSocketSameOrigin(
 function selectWebSocketProtocol(
   protocols: Set<string>,
   password: string | undefined,
+  oidcEnabled: boolean,
 ): string | false {
-  if (!password) {
+  if (!password && !oidcEnabled) {
     return protocols.values().next().value ?? false;
   }
 
-  for (const protocol of protocols) {
-    const token = extractWsBearerToken(protocol);
-    if (token !== null) {
-      return protocol;
+  if (oidcEnabled) {
+    for (const protocol of protocols) {
+      const ticket = extractWsTicketFromProtocol(protocol);
+      if (ticket !== null) {
+        return protocol;
+      }
+    }
+  }
+
+  if (password) {
+    for (const protocol of protocols) {
+      const token = extractWsBearerToken(protocol);
+      if (token !== null) {
+        return protocol;
+      }
     }
   }
 

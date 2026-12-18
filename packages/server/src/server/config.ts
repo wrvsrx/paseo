@@ -22,6 +22,7 @@ import type {
 import { ProviderOverrideSchema } from "./agent/provider-launch-config.js";
 import { AgentProviderSchema } from "@getpaseo/protocol/provider-manifest";
 import { hashDaemonPassword } from "./auth.js";
+import { hasOidcIdentityAllowlist, type DaemonOidcAuthConfig } from "./auth/oidc-verifier.js";
 import { resolveSpeechConfig } from "./speech/speech-config-resolver.js";
 import { readSpeechSettings } from "./speech/speech-settings.js";
 import { mergeHostnames, parseHostnamesEnv, type HostnamesConfig } from "./hostnames.js";
@@ -286,7 +287,12 @@ interface ResolvedRelay {
   publicUseTls: boolean;
 }
 
-type EnvConfigErrorReason = "invalid_boolean" | "whitespace_only";
+type EnvConfigErrorReason =
+  | "invalid_boolean"
+  | "whitespace_only"
+  | "missing_required"
+  | "invalid_url"
+  | "missing_allowlist";
 
 class EnvConfigError extends Error {
   constructor(
@@ -531,17 +537,169 @@ function parsePasswordEnv(value: string | undefined): string | undefined {
   return password;
 }
 
+function parseCsvEnv(value: string | undefined): string[] | undefined {
+  if (value === undefined) {
+    return undefined;
+  }
+  return value
+    .split(",")
+    .map((entry) => entry.trim())
+    .filter((entry) => entry.length > 0);
+}
+
+function parseOidcEnabledSetting(
+  env: NodeJS.ProcessEnv,
+  persistedEnabled: boolean | undefined,
+): boolean {
+  const envEnabled = parseBooleanEnv(env.PASEO_OIDC_ENABLED);
+  if (
+    env.PASEO_OIDC_ENABLED !== undefined &&
+    env.PASEO_OIDC_ENABLED.trim() !== "" &&
+    envEnabled === undefined
+  ) {
+    throw new EnvConfigError(
+      "PASEO_OIDC_ENABLED",
+      "invalid_boolean",
+      `Invalid PASEO_OIDC_ENABLED value ${JSON.stringify(env.PASEO_OIDC_ENABLED)}. Use true or false.`,
+    );
+  }
+  return envEnabled ?? persistedEnabled ?? false;
+}
+
+function assertValidOidcIssuerUrl(issuer: string | undefined): string {
+  if (!issuer) {
+    throw new EnvConfigError(
+      "PASEO_OIDC_ISSUER",
+      "missing_required",
+      "OIDC authentication is enabled but no issuer URL is configured (set daemon.auth.oidc.issuer or PASEO_OIDC_ISSUER).",
+    );
+  }
+  try {
+    const parsedIssuer = new URL(issuer);
+    if (parsedIssuer.protocol !== "https:" && parsedIssuer.protocol !== "http:") {
+      throw new Error("unsupported protocol");
+    }
+  } catch {
+    throw new EnvConfigError(
+      "PASEO_OIDC_ISSUER",
+      "invalid_url",
+      `Invalid OIDC issuer URL ${JSON.stringify(issuer)}.`,
+    );
+  }
+  return issuer;
+}
+
+function nonEmptyArray(values: readonly string[] | undefined): readonly string[] | undefined {
+  return values && values.length > 0 ? values : undefined;
+}
+
+function resolveOidcAllowlistFields(
+  env: NodeJS.ProcessEnv,
+  persistedOidc: NonNullable<NonNullable<PersistedConfig["daemon"]>["auth"]>["oidc"],
+): Pick<DaemonOidcAuthConfig, "allowedEmails" | "allowedSubjects" | "allowedGroups"> {
+  const allowedEmails = nonEmptyArray(
+    parseCsvEnv(env.PASEO_OIDC_ALLOWED_EMAILS) ?? persistedOidc?.allowedEmails,
+  );
+  const allowedSubjects = nonEmptyArray(
+    parseCsvEnv(env.PASEO_OIDC_ALLOWED_SUBJECTS) ?? persistedOidc?.allowedSubjects,
+  );
+  const allowedGroups = nonEmptyArray(
+    parseCsvEnv(env.PASEO_OIDC_ALLOWED_GROUPS) ?? persistedOidc?.allowedGroups,
+  );
+  return {
+    ...(allowedEmails ? { allowedEmails } : {}),
+    ...(allowedSubjects ? { allowedSubjects } : {}),
+    ...(allowedGroups ? { allowedGroups } : {}),
+  };
+}
+
+function resolveOidcOptionalFields(
+  env: NodeJS.ProcessEnv,
+  persistedOidc: NonNullable<NonNullable<PersistedConfig["daemon"]>["auth"]>["oidc"],
+): Partial<DaemonOidcAuthConfig> {
+  const audience = nonEmptyEnv(env.PASEO_OIDC_AUDIENCE) ?? persistedOidc?.audience?.trim();
+  const scopes = nonEmptyArray(parseCsvEnv(env.PASEO_OIDC_SCOPES) ?? persistedOidc?.scopes);
+  const groupsClaim = nonEmptyEnv(env.PASEO_OIDC_GROUPS_CLAIM) ?? persistedOidc?.groupsClaim;
+
+  return {
+    ...resolveOidcAllowlistFields(env, persistedOidc),
+    ...(audience ? { audience } : {}),
+    ...(scopes ? { scopes } : {}),
+    ...(groupsClaim ? { groupsClaim } : {}),
+    ...(persistedOidc?.clockSkewSeconds !== undefined
+      ? { clockSkewSeconds: persistedOidc.clockSkewSeconds }
+      : {}),
+  };
+}
+
+function resolveOidcAuthConfig(
+  env: NodeJS.ProcessEnv,
+  persisted: ReturnType<typeof loadPersistedConfig>,
+): DaemonOidcAuthConfig | undefined {
+  const persistedOidc = persisted.daemon?.auth?.oidc;
+  if (!parseOidcEnabledSetting(env, persistedOidc?.enabled)) {
+    return undefined;
+  }
+
+  const issuer = assertValidOidcIssuerUrl(
+    nonEmptyEnv(env.PASEO_OIDC_ISSUER) ?? persistedOidc?.issuer?.trim(),
+  );
+  const clientId = nonEmptyEnv(env.PASEO_OIDC_CLIENT_ID) ?? persistedOidc?.clientId?.trim();
+  if (!clientId) {
+    throw new EnvConfigError(
+      "PASEO_OIDC_CLIENT_ID",
+      "missing_required",
+      "OIDC authentication is enabled but no clientId is configured (set daemon.auth.oidc.clientId or PASEO_OIDC_CLIENT_ID).",
+    );
+  }
+
+  const resolved: DaemonOidcAuthConfig = {
+    enabled: true,
+    issuer,
+    clientId,
+    ...resolveOidcOptionalFields(env, persistedOidc),
+  };
+
+  if (!hasOidcIdentityAllowlist(resolved)) {
+    throw new EnvConfigError(
+      "PASEO_OIDC_ALLOWED_EMAILS",
+      "missing_allowlist",
+      "OIDC authentication requires at least one allowlist rule (allowedEmails, allowedSubjects, or allowedGroups).",
+    );
+  }
+
+  return resolved;
+}
+
+function resolvePasswordAuthFields(
+  envPassword: string | undefined,
+  persistedPassword: string | undefined,
+): Pick<NonNullable<PaseoDaemonConfig["auth"]>, "password" | "managedByEnv"> {
+  if (envPassword) {
+    return { password: hashDaemonPassword(envPassword), managedByEnv: true };
+  }
+  if (persistedPassword) {
+    return { password: persistedPassword, managedByEnv: false };
+  }
+  return {};
+}
+
 function resolveAuthConfig(
   env: NodeJS.ProcessEnv,
   persisted: ReturnType<typeof loadPersistedConfig>,
 ): PaseoDaemonConfig["auth"] {
   const envPassword = parsePasswordEnv(env.PASEO_PASSWORD);
-  if (envPassword) {
-    return { password: hashDaemonPassword(envPassword), managedByEnv: true };
+  const oidcConfig = resolveOidcAuthConfig(env, persisted);
+  const passwordFields = resolvePasswordAuthFields(envPassword, persisted.daemon?.auth?.password);
+
+  if (!passwordFields.password && !oidcConfig) {
+    return undefined;
   }
-  return persisted.daemon?.auth?.password
-    ? { password: persisted.daemon.auth.password, managedByEnv: false }
-    : undefined;
+
+  return {
+    ...passwordFields,
+    ...(oidcConfig ? { oidcConfig } : {}),
+  };
 }
 
 function resolveWorktreesRoot(
@@ -835,6 +993,20 @@ function resolveCoreDaemonOverridePaths(
   }
   if (env.PASEO_APP_BASE_URL !== undefined) paths.push("app.baseUrl");
   if (env.PASEO_PASSWORD?.trim()) paths.push("daemon.auth.password");
+  const oidcEnvOverrides: ReadonlyArray<readonly [keyof NodeJS.ProcessEnv, string]> = [
+    ["PASEO_OIDC_ENABLED", "daemon.auth.oidc.enabled"],
+    ["PASEO_OIDC_ISSUER", "daemon.auth.oidc.issuer"],
+    ["PASEO_OIDC_CLIENT_ID", "daemon.auth.oidc.clientId"],
+    ["PASEO_OIDC_AUDIENCE", "daemon.auth.oidc.audience"],
+    ["PASEO_OIDC_SCOPES", "daemon.auth.oidc.scopes"],
+    ["PASEO_OIDC_ALLOWED_EMAILS", "daemon.auth.oidc.allowedEmails"],
+    ["PASEO_OIDC_ALLOWED_SUBJECTS", "daemon.auth.oidc.allowedSubjects"],
+    ["PASEO_OIDC_ALLOWED_GROUPS", "daemon.auth.oidc.allowedGroups"],
+    ["PASEO_OIDC_GROUPS_CLAIM", "daemon.auth.oidc.groupsClaim"],
+  ];
+  for (const [envKey, configPath] of oidcEnvOverrides) {
+    if (env[envKey] !== undefined) paths.push(configPath);
+  }
   return paths;
 }
 

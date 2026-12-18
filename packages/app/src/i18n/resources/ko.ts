@@ -2298,6 +2298,18 @@ export const ko: TranslationResources = {
       title: "비밀번호가 올바르지 않습니다",
       description: "저장된 비밀번호가 이 호스트에서 거부되었습니다.",
     },
+    oidcRequired: {
+      title: "로그인이 필요합니다",
+      description: "이 호스트에 연결하려면 싱글 사인온(SSO)으로 로그인하세요.",
+    },
+    oidcSessionExpired: {
+      title: "세션이 만료되었습니다",
+      description: "SSO 세션이 만료되었습니다. 다시 연결하려면 로그인하세요.",
+    },
+    oidcInvalid: {
+      title: "로그인이 거부되었습니다",
+      description: "이 호스트가 SSO 자격 증명을 거부했습니다. 다시 로그인하세요.",
+    },
     updateRequired: {
       title: "연결하려면 Paseo를 업데이트하세요",
       incompatibleDescription: "이 호스트에는 최신 버전의 Paseo가 필요합니다.",
@@ -2315,12 +2327,14 @@ export const ko: TranslationResources = {
     messageFromHost: "{{hostName}}의 메시지: “{{message}}”",
     shortStatus: {
       passwordRequired: "비밀번호 필요",
+      signInRequired: "로그인 필요",
       updateRequired: "업데이트 필요",
       pairingRequired: "페어링 필요",
       refused: "거부됨",
     },
     actions: {
       enterPassword: "비밀번호 입력",
+      signInWithSso: "SSO로 로그인",
       pairLink: "페어링 링크 붙여넣기",
       scanQr: "QR 코드 스캔",
       checkForUpdates: "업데이트 확인",

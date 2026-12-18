@@ -226,13 +226,19 @@ import {
 import { terminateWithTreeKill } from "../utils/tree-kill.js";
 import { withTimeout } from "../utils/promise-timeout.js";
 import { isHostnameAllowed, type HostnamesConfig } from "./hostnames.js";
+import { OIDC_PROTECTED_RESOURCE_PATH, OIDC_WS_TICKET_PATH } from "@getpaseo/protocol/oidc-auth";
 import {
+  buildRequestOrigin,
   createRequireBearerMiddleware,
   resolveAgentMcpCaller,
   type DaemonAuthConfig,
+  type DaemonOidcRuntimeAuth,
+  type OidcAuthenticatedRequest,
 } from "./auth.js";
 import { AgentMcpTokenRegistry } from "./agent/mcp-token-registry.js";
 import { DaemonPasswordStore } from "./auth/daemon-password-store.js";
+import { OidcJwtVerifier } from "./auth/oidc-verifier.js";
+import { OidcWsTicketStore } from "./auth/ws-ticket-store.js";
 import {
   isOwnerSocket,
   isUnixOwnerEndpoint,
@@ -536,6 +542,55 @@ async function reconcileManagedProcessLedger(
   if (reapResult.checked > 0 || reapResult.errors.length > 0) {
     logger.info(reapResult, "Managed helper process ledger reconciled");
   }
+}
+
+function resolveBootstrapOidcRuntimeAuth(
+  auth: DaemonAuthConfig | undefined,
+): DaemonOidcRuntimeAuth | undefined {
+  if (auth?.oidc) return auth.oidc;
+  if (!auth?.oidcConfig?.enabled) return undefined;
+  return {
+    verifier: new OidcJwtVerifier({ config: auth.oidcConfig }),
+    ticketStore: new OidcWsTicketStore(),
+  };
+}
+
+function mountOidcDiscoveryRoute(
+  app: express.Application,
+  oidcRuntimeAuth: DaemonOidcRuntimeAuth | undefined,
+): void {
+  app.get(OIDC_PROTECTED_RESOURCE_PATH, (req, res) => {
+    if (!oidcRuntimeAuth) {
+      res.status(404).json({ error: "OIDC authentication is not configured" });
+      return;
+    }
+    res.setHeader("Cache-Control", "no-store");
+    res.json(oidcRuntimeAuth.verifier.getProtectedResourceMetadata(buildRequestOrigin(req)));
+  });
+}
+
+function mountOidcWsTicketRoute(
+  app: express.Application,
+  oidcRuntimeAuth: DaemonOidcRuntimeAuth | undefined,
+): void {
+  app.post(OIDC_WS_TICKET_PATH, (req, res) => {
+    if (!oidcRuntimeAuth) {
+      res.status(404).json({ error: "OIDC authentication is not configured" });
+      return;
+    }
+    const oidcIdentity = (req as OidcAuthenticatedRequest).oidcIdentity;
+    if (!oidcIdentity) {
+      res.status(401).json({ error: "OIDC bearer token required" });
+      return;
+    }
+    const issued = oidcRuntimeAuth.ticketStore.issue(oidcIdentity);
+    if (!issued) {
+      res.status(401).json({ error: "OIDC token expired" });
+      return;
+    }
+    res.setHeader("Cache-Control", "no-store");
+    res.json(issued);
+  });
 }
 
 function mountWebUi(app: express.Application, config: PaseoDaemonConfig, logger: Logger): void {
@@ -934,6 +989,7 @@ async function assemblePaseoDaemon({
       res.setHeader("Access-Control-Allow-Origin", origin);
       res.setHeader("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS");
       res.setHeader("Access-Control-Allow-Headers", "Content-Type, Authorization");
+      res.setHeader("Access-Control-Expose-Headers", "WWW-Authenticate");
       res.setHeader("Access-Control-Allow-Credentials", "true");
     }
     if (req.method === "OPTIONS") {
@@ -951,6 +1007,12 @@ async function assemblePaseoDaemon({
     createTerminalActivityJsonParser(),
     handleTerminalActivityRequest,
   );
+
+  const oidcRuntimeAuth = resolveBootstrapOidcRuntimeAuth(config.auth);
+
+  // RFC 9728 protected resource discovery (mounted after CORS and before web UI
+  // and daemon bearer auth so cross-origin clients can discover the IdP).
+  mountOidcDiscoveryRoute(app, oidcRuntimeAuth);
 
   // Serve the bundled browser web UI when enabled. Mounted after host/CORS
   // handling, but before daemon bearer auth, so static app files load without
@@ -972,14 +1034,19 @@ async function assemblePaseoDaemon({
 
     managedByEnv: passwordStore.getStatus().managedByEnv,
     passwordStore,
+    ...(config.auth?.oidcConfig ? { oidcConfig: config.auth.oidcConfig } : {}),
+    ...(oidcRuntimeAuth ? { oidc: oidcRuntimeAuth } : {}),
   };
+
   app.use(
     createRequireBearerMiddleware(daemonAuth, (context) => {
-      logger.warn(context, "Rejected HTTP request with invalid daemon password");
+      logger.warn(context, "Rejected HTTP request with invalid daemon credentials");
     }),
   );
 
   app.use(express.json());
+
+  mountOidcWsTicketRoute(app, oidcRuntimeAuth);
 
   // Health check endpoint
   app.get("/api/health", (_req, res) => {
@@ -998,6 +1065,7 @@ async function assemblePaseoDaemon({
       listen: formatListenTarget(boundListenTarget ?? listenTarget),
       passwordConfigured: passwordStatus.configured,
       passwordManagedByEnv: passwordStatus.managedByEnv,
+      oidcConfigured: Boolean(oidcRuntimeAuth),
     });
   });
 
@@ -2235,7 +2303,8 @@ async function assemblePaseoDaemon({
                 {
                   host: boundListenTarget.host,
                   port: boundListenTarget.port,
-                  authRequired: !!config.auth?.password,
+                  authRequired: Boolean(config.auth?.password || oidcRuntimeAuth),
+                  oidcConfigured: Boolean(oidcRuntimeAuth),
                   elapsed: elapsed(),
                 },
                 `Server listening on http://${boundListenTarget.host}:${boundListenTarget.port}`,
@@ -2244,7 +2313,8 @@ async function assemblePaseoDaemon({
               logger.info(
                 {
                   path: boundListenTarget.path,
-                  authRequired: !!config.auth?.password,
+                  authRequired: Boolean(config.auth?.password || oidcRuntimeAuth),
+                  oidcConfigured: Boolean(oidcRuntimeAuth),
                   elapsed: elapsed(),
                 },
                 `Server listening on ${boundListenTarget.path}`,
@@ -2252,6 +2322,12 @@ async function assemblePaseoDaemon({
             }
             if (config.auth?.password) {
               logger.info("Daemon password authentication enabled");
+            }
+            if (oidcRuntimeAuth) {
+              logger.info(
+                { issuer: oidcRuntimeAuth.verifier.getChallengeMetadata().issuer },
+                "Daemon OIDC authentication enabled",
+              );
             }
 
             wsServer = new VoiceAssistantWebSocketServer(

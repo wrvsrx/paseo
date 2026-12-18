@@ -2326,6 +2326,20 @@ export const es: TranslationResources = {
       title: "Contraseña incorrecta",
       description: "Este host rechazó la contraseña guardada.",
     },
+    oidcRequired: {
+      title: "Inicio de sesión requerido",
+      description: "Inicia sesión con inicio de sesión único (SSO) para conectar con este host.",
+    },
+    oidcSessionExpired: {
+      title: "Sesión caducada",
+      description:
+        "Tu sesión de inicio de sesión único caducó. Inicia sesión de nuevo para reconectar.",
+    },
+    oidcInvalid: {
+      title: "Inicio de sesión rechazado",
+      description:
+        "Este host rechazó tus credenciales de inicio de sesión único. Inicia sesión de nuevo.",
+    },
     updateRequired: {
       title: "Actualiza Paseo para conectar",
       incompatibleDescription: "Este host requiere una versión más reciente de Paseo.",
@@ -2343,12 +2357,14 @@ export const es: TranslationResources = {
     messageFromHost: "Mensaje de {{hostName}}: «{{message}}»",
     shortStatus: {
       passwordRequired: "Contraseña requerida",
+      signInRequired: "Inicio de sesión requerido",
       updateRequired: "Actualización requerida",
       pairingRequired: "Emparejamiento requerido",
       refused: "Rechazado",
     },
     actions: {
       enterPassword: "Introducir contraseña",
+      signInWithSso: "Iniciar sesión con SSO",
       pairLink: "Pegar enlace de emparejamiento",
       scanQr: "Escanear código QR",
       checkForUpdates: "Buscar actualizaciones",

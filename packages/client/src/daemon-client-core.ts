@@ -150,6 +150,7 @@ import type {
   DaemonGetPairingOfferResponse,
   DaemonConfigReloadResponse,
   DaemonAuthPasswordSetResponse,
+  DaemonAuthOidcRefreshResponse,
   DiagnosticsResponse,
   AgentRewindResponseMessage,
   AgentProviderSwitchRequest,
@@ -216,6 +217,18 @@ import {
   isPluginFrameOpcode,
   PluginFrameOpcode,
 } from "@getpaseo/protocol/binary-frames/plugin";
+import {
+  OidcAuthChallengeMetadataSchema,
+  buildWsTicketProtocol,
+  type OidcAuthChallengeMetadata,
+} from "@getpaseo/protocol/oidc-auth";
+import { deriveHttpBaseUrlFromWebSocketUrl, exchangeOidcWsTicket } from "./oidc-auth.js";
+export {
+  deriveHttpBaseUrlFromWebSocketUrl,
+  discoverOidcProtectedResource,
+  exchangeOidcWsTicket,
+  type OidcWsTicketExchangeResult,
+} from "./oidc-auth.js";
 import {
   createRelayUpgradeTransportFactory,
   describeEndpointSecurityClose,
@@ -312,6 +325,7 @@ export interface DaemonHelloRejection {
   readonly reason: string;
   readonly accepts: readonly string[];
   readonly message?: string;
+  readonly oidc?: OidcAuthChallengeMetadata;
 }
 
 export type DaemonAuthFailureReason = "password_required" | "incorrect_password";
@@ -395,6 +409,7 @@ export function normalizeHelloRejection(raw: {
   reason: string;
   accepts?: readonly string[];
   message?: string;
+  oidc?: OidcAuthChallengeMetadata;
 }): DaemonHelloRejection {
   const reason = sanitizeHelloRejectionToken(raw.reason) || "connection_refused";
   const accepts: string[] = [];
@@ -410,7 +425,15 @@ export function normalizeHelloRejection(raw: {
     }
   }
   const message = sanitizeHelloRejectionMessage(raw.message);
-  return message !== undefined ? { reason, accepts, message } : { reason, accepts };
+  const parsedOidc =
+    raw.oidc !== undefined ? OidcAuthChallengeMetadataSchema.safeParse(raw.oidc) : null;
+  const oidc = parsedOidc?.success ? parsedOidc.data : undefined;
+  return {
+    reason,
+    accepts,
+    ...(message !== undefined ? { message } : {}),
+    ...(oidc !== undefined ? { oidc } : {}),
+  };
 }
 
 function describeHelloRejection(rejection: DaemonHelloRejection): string {
@@ -419,6 +442,12 @@ function describeHelloRejection(rejection: DaemonHelloRejection): string {
       return "Password required";
     case "incorrect_password":
       return "Incorrect password";
+    case "oidc_required":
+      return "OIDC sign-in required";
+    case "oidc_token_expired":
+      return "OIDC session expired";
+    case "oidc_token_invalid":
+      return "Invalid OIDC credentials";
     case "incompatible_protocol":
       return "Incompatible protocol version";
     default:
@@ -487,6 +516,15 @@ function helloRejectionFromLegacyClose(event: unknown): DaemonHelloRejection | n
   }
   if (reason === "Incorrect password") {
     return normalizeHelloRejection({ reason: "incorrect_password", accepts: ["password"] });
+  }
+  if (reason === "OIDC sign-in required") {
+    return normalizeHelloRejection({ reason: "oidc_required", accepts: ["oidc"] });
+  }
+  if (reason === "OIDC session expired" || reason === "OIDC ticket invalid or expired") {
+    return normalizeHelloRejection({ reason: "oidc_token_expired", accepts: ["oidc"] });
+  }
+  if (reason === "Invalid OIDC credentials") {
+    return normalizeHelloRejection({ reason: "oidc_token_invalid", accepts: ["oidc"] });
   }
   // COMPAT(evolvableHelloRejection): added in v0.20.0, remove after 2027-06-03.
   // Daemons older than evolvable_hello_rejection close with 4003 without a hello.rejected frame.
@@ -641,6 +679,19 @@ export interface PluginClientBundleStore {
 /** Endpoint security negotiated on a relay connection. See docs/relay-endpoint-security.md. */
 export type RelaySecurityMode = "legacy" | "protected";
 
+export interface DaemonClientOidcToken {
+  readonly token: string;
+  /** Token expiration timestamp in Unix milliseconds. */
+  readonly expiresAt: number;
+}
+
+export interface DaemonClientOidcAuthConfig {
+  getAccessToken: (options?: { forceRefresh?: boolean }) => Promise<DaemonClientOidcToken | null>;
+  httpBaseUrl?: string;
+  wsTicketPath?: string;
+  fetch?: typeof fetch;
+}
+
 export interface DaemonClientConfig {
   /** Deliver compact bodies/hash references to a caller-owned snapshot cache.
    * The default keeps public SDK snapshot entries expanded. */
@@ -656,6 +707,7 @@ export interface DaemonClientConfig {
   hostLink?: boolean;
   runtimeGeneration?: number | null;
   password?: string;
+  oidc?: DaemonClientOidcAuthConfig;
   // COMPAT(ownerIpc): added in v0.21.4, remove after 2027-06-15.
   // Client-only upgrade auth for already-running pre-IPC password-protected daemons.
   legacyLocalCredential?: string;
@@ -1889,6 +1941,8 @@ export class DaemonClientCore {
   private livenessHeartbeatTimer: ReturnType<typeof setTimeout> | null = null;
   private lastLivenessRttMs: number | null = null;
   private consecutiveLivenessFailures = 0;
+  private activeOidcExpiresAt: number | null = null;
+  private oidcRefreshTimer: ReturnType<typeof setTimeout> | null = null;
 
   constructor(private config: DaemonClientConfig) {
     this.codec = config.protocolCodec ?? leanProtocolCodec;
@@ -2013,6 +2067,8 @@ export class DaemonClientCore {
     );
 
     try {
+      this.activeOidcExpiresAt = null;
+      this.stopOidcRefreshTimer();
       const selected = chooseConnectionAuth(this.config);
       this.helloAuth = selected.helloAuth;
       const baseTransportFactory =
@@ -2020,6 +2076,12 @@ export class DaemonClientCore {
         createWebSocketTransportFactory(this.config.webSocketFactory ?? defaultWebSocketFactory);
       const isRelayTransport = isRelayClientWebSocketUrl(this.config.url);
       this.assertEncryptedRelayAuth(selected.helloAuth, isRelayTransport);
+
+      const oidcProtocols =
+        this.config.oidc && !isRelayTransport
+          ? await this.resolveOidcHandshakeProtocols(attempt)
+          : undefined;
+      if (this.connectionAttempt !== attempt) return;
 
       // Relay upgrades are routing only: credentials never reach the relay socket.
       let transportFactory = isRelayTransport
@@ -2047,10 +2109,11 @@ export class DaemonClientCore {
         });
       }
       const transportUrl = this.resolveTransportUrlForAttempt();
+      const protocols = oidcProtocols ?? selected.protocols;
       const transport = transportFactory({
         url: transportUrl,
         headers: selected.headers,
-        ...(selected.protocols ? { protocols: selected.protocols } : {}),
+        ...(protocols ? { protocols } : {}),
       });
       this.traceConnectionAttempt += 1;
       this.transport = transport;
@@ -7330,6 +7393,19 @@ export class DaemonClientCore {
     });
   }
 
+  async refreshOidcAuth(
+    token: string,
+    requestId?: string,
+  ): Promise<DaemonAuthOidcRefreshResponse["payload"]> {
+    return this.sendNamespacedCorrelatedSessionRequest<"daemon.auth.oidc.refresh.response">({
+      requestId,
+      message: {
+        type: "daemon.auth.oidc.refresh.request",
+        token,
+      },
+    });
+  }
+
   async connectHub(
     hubUrl: string,
     token: string,
@@ -8749,7 +8825,97 @@ export class DaemonClientCore {
     }
   }
 
+  private async resolveOidcHandshakeProtocols(
+    attempt: ConnectionAttempt,
+  ): Promise<string[] | undefined> {
+    const oidc = this.config.oidc;
+    if (!oidc) return undefined;
+    const httpBaseUrl = oidc.httpBaseUrl ?? deriveHttpBaseUrlFromWebSocketUrl(this.config.url);
+    if (!httpBaseUrl) return undefined;
+
+    let tokenResult = await oidc.getAccessToken();
+    if (this.connectionAttempt !== attempt || !tokenResult) return undefined;
+
+    let ticketResult = await exchangeOidcWsTicket({
+      httpBaseUrl,
+      accessToken: tokenResult.token,
+      wsTicketPath: oidc.wsTicketPath,
+      fetch: oidc.fetch,
+    });
+    if (this.connectionAttempt !== attempt) return undefined;
+
+    if (!ticketResult.ok && ticketResult.status === 401) {
+      const refreshed = await oidc.getAccessToken({ forceRefresh: true });
+      if (this.connectionAttempt !== attempt || !refreshed) return undefined;
+      tokenResult = refreshed;
+      ticketResult = await exchangeOidcWsTicket({
+        httpBaseUrl,
+        accessToken: refreshed.token,
+        wsTicketPath: oidc.wsTicketPath,
+        fetch: oidc.fetch,
+      });
+      if (this.connectionAttempt !== attempt) return undefined;
+    }
+
+    if (!ticketResult.ok) return undefined;
+    this.activeOidcExpiresAt = tokenResult.expiresAt;
+    return [buildWsTicketProtocol(ticketResult.ticket)];
+  }
+
+  private stopOidcRefreshTimer(): void {
+    if (this.oidcRefreshTimer) {
+      clearTimeout(this.oidcRefreshTimer);
+      this.oidcRefreshTimer = null;
+    }
+  }
+
+  private scheduleOidcRefreshTimer(): void {
+    this.stopOidcRefreshTimer();
+    if (
+      !this.config.oidc ||
+      this.activeOidcExpiresAt === null ||
+      this.connectionState.status !== "connected" ||
+      this.lastServerInfoMessage?.features?.oidcAuth !== true
+    ) {
+      return;
+    }
+    const remainingMs = this.activeOidcExpiresAt - Date.now();
+    const leadMs = remainingMs > 120_000 ? 60_000 : Math.max(0, Math.floor(remainingMs / 2));
+    const delayMs = Math.max(1_000, remainingMs - leadMs);
+    const timer = setTimeout(() => {
+      this.oidcRefreshTimer = null;
+      void this.performProactiveOidcRefresh();
+    }, delayMs);
+    (timer as unknown as { unref?: () => void }).unref?.();
+    this.oidcRefreshTimer = timer;
+  }
+
+  private async performProactiveOidcRefresh(): Promise<void> {
+    if (!this.config.oidc || this.connectionState.status !== "connected") {
+      return;
+    }
+    try {
+      const next = await this.config.oidc.getAccessToken({ forceRefresh: true });
+      if (!next || this.connectionState.status !== "connected") {
+        return;
+      }
+      const refreshed = await this.refreshOidcAuth(next.token);
+      if (this.connectionState.status !== "connected") {
+        return;
+      }
+      this.activeOidcExpiresAt = refreshed.expiresAt;
+      this.scheduleOidcRefreshTimer();
+    } catch (error) {
+      this.logger.warn(
+        { errorName: error instanceof Error ? error.name : "Error" },
+        "Proactive OIDC session refresh failed",
+      );
+    }
+  }
+
   private disposeTransport(code = 1001, reason = "Reconnecting"): void {
+    this.stopOidcRefreshTimer();
+    this.activeOidcExpiresAt = null;
     this.frameTransport?.close();
     this.frameTransport = null;
     this.owned.disconnected();
@@ -9160,6 +9326,8 @@ export class DaemonClientCore {
     immediate?: boolean;
   }): void {
     this.clearConnectionAttempt();
+    this.stopOidcRefreshTimer();
+    this.activeOidcExpiresAt = null;
     if (this.reconnectTimeout) {
       clearTimeout(this.reconnectTimeout);
       this.reconnectTimeout = null;
@@ -9381,6 +9549,7 @@ export class DaemonClientCore {
           this.reconnectAttempt = 0;
           this.updateConnectionState({ status: "connected" }, { event: "HELLO_SERVER_INFO" });
           this.startLivenessHeartbeat();
+          this.scheduleOidcRefreshTimer();
           this.diffStreams.connected(serverInfo.features?.diffSubscription === true);
           this.owned.restore(serverInfo, {
             ...DEFAULT_CLIENT_CAPABILITIES,

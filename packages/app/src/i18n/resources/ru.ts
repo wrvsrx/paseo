@@ -2320,6 +2320,18 @@ export const ru: TranslationResources = {
       title: "Неверный пароль",
       description: "Сохранённый пароль был отклонён этим хостом.",
     },
+    oidcRequired: {
+      title: "Требуется вход",
+      description: "Войдите через единый вход (SSO), чтобы подключиться к этому хосту.",
+    },
+    oidcSessionExpired: {
+      title: "Сеанс истёк",
+      description: "Срок действия сеанса SSO истёк. Войдите снова для переподключения.",
+    },
+    oidcInvalid: {
+      title: "Вход отклонён",
+      description: "Этот хост отклонил ваши учётные данные SSO. Войдите снова.",
+    },
     updateRequired: {
       title: "Обновите Paseo для подключения",
       incompatibleDescription: "Для этого хоста требуется более новая версия Paseo.",
@@ -2337,12 +2349,14 @@ export const ru: TranslationResources = {
     messageFromHost: "Сообщение от {{hostName}}: «{{message}}»",
     shortStatus: {
       passwordRequired: "Требуется пароль",
+      signInRequired: "Требуется вход",
       updateRequired: "Требуется обновление",
       pairingRequired: "Требуется сопряжение",
       refused: "Отклонено",
     },
     actions: {
       enterPassword: "Ввести пароль",
+      signInWithSso: "Войти через SSO",
       pairLink: "Вставить ссылку сопряжения",
       scanQr: "Сканировать QR-код",
       checkForUpdates: "Проверить обновления",

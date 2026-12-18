@@ -26,11 +26,19 @@ import { Field, FormTextInput } from "@/components/ui/form-field";
 import { SegmentedControl, type SegmentedControlOption } from "@/components/ui/segmented-control";
 import { getIsElectron, isWeb } from "@/constants/platform";
 import {
+  isOidcRefusal,
   isPasswordRefusal,
   resolveHostRefusal,
   type HostRefusalPresentation,
 } from "@/hosts/host-refusal";
 import { HostRefusalInlineAlert } from "@/hosts/host-refusal-body";
+import { startOidcSignIn } from "@/oidc/oidc-pkce";
+import { defaultOidcSessionStore } from "@/oidc/oidc-store";
+import {
+  hostOidcConfigFromChallenge,
+  resolveOidcChallengeForDirectHost,
+} from "@/oidc/start-host-oidc";
+import type { OidcAuthChallengeMetadata } from "@getpaseo/protocol/oidc-auth";
 import { useHardwareKeyboardPresent } from "@/keyboard/availability";
 import { getConnectionHelloRejection } from "@/utils/test-daemon-connection";
 import {
@@ -161,6 +169,11 @@ function AddHostModalContent({ visible, onClose, onCancel, onSaved }: AddHostMod
   const [refusalPresentation, setRefusalPresentation] = useState<HostRefusalPresentation | null>(
     null,
   );
+  const [pendingOidcSignIn, setPendingOidcSignIn] = useState<{
+    metadata: OidcAuthChallengeMetadata;
+    endpoint: string;
+    useTls: boolean;
+  } | null>(null);
   // Switching modes mounts the other mode's fields. They take focus when the user was typing
   // or has a keyboard, so a phone's keyboard stays up instead of closing on the switch.
   const [focusModeBody, setFocusModeBody] = useState(false);
@@ -225,6 +238,7 @@ function AddHostModalContent({ visible, onClose, onCancel, onSaved }: AddHostMod
         setFocusModeBody(keyboardPresent || fieldFocused.current);
         setErrorMessage("");
         setRefusalPresentation(null);
+        setPendingOidcSignIn(null);
       }
       setInput(next);
     },
@@ -268,6 +282,54 @@ function AddHostModalContent({ visible, onClose, onCancel, onSaved }: AddHostMod
     [directConnectionLabels, t],
   );
 
+  const tryHandleOidcRejection = useCallback(
+    async (
+      connection: Extract<ResolvedDirectConnection, { kind: "direct" }>,
+      rejection: NonNullable<ReturnType<typeof getConnectionHelloRejection>>,
+    ): Promise<boolean> => {
+      const challenge = await resolveOidcChallengeForDirectHost({
+        endpoint: connection.endpoint,
+        useTls: connection.useTls,
+        rejection,
+      });
+      if (!challenge) return false;
+      // If the browser already holds a valid session for the same IdP + client
+      // (e.g. connecting a second host behind the same SSO), connect immediately.
+      const existingToken = await defaultOidcSessionStore.getValidAccessToken({
+        issuer: challenge.issuer,
+        clientId: challenge.clientId,
+        audience: challenge.audience,
+      });
+      if (existingToken) {
+        try {
+          const retryResult = await probeAndUpsertDirectConnection({
+            endpoint: connection.endpoint,
+            useTls: connection.useTls,
+            oidc: hostOidcConfigFromChallenge(challenge),
+          });
+          const isNewHost = !daemons.some((daemon) => daemon.serverId === retryResult.serverId);
+          onSaved?.({
+            profile: retryResult.profile,
+            serverId: retryResult.serverId,
+            hostname: retryResult.hostname,
+            isNewHost,
+          });
+          handleClose();
+          return true;
+        } catch {
+          // Fall through to interactive SSO sign-in if the existing token was rejected.
+        }
+      }
+      setPendingOidcSignIn({
+        metadata: challenge,
+        endpoint: connection.endpoint,
+        useTls: connection.useTls,
+      });
+      return false;
+    },
+    [daemons, handleClose, onSaved, probeAndUpsertDirectConnection],
+  );
+
   const handleSave = useCallback(async () => {
     if (isSaving) return;
 
@@ -285,6 +347,7 @@ function AddHostModalContent({ visible, onClose, onCancel, onSaved }: AddHostMod
       setIsSaving(true);
       setErrorMessage("");
       setRefusalPresentation(null);
+      setPendingOidcSignIn(null);
       const result = await connect(connection);
       if (!result) return;
       const { profile, serverId, hostname } = result;
@@ -294,6 +357,13 @@ function AddHostModalContent({ visible, onClose, onCancel, onSaved }: AddHostMod
     } catch (error) {
       const rejection = getConnectionHelloRejection(error);
       if (rejection) {
+        if (
+          connection.kind === "direct" &&
+          isOidcRefusal(rejection) &&
+          (await tryHandleOidcRejection(connection, rejection))
+        ) {
+          return;
+        }
         const targetHostName =
           connection.kind === "relay"
             ? (uriHostLabel(connection.link) ?? "host")
@@ -332,7 +402,34 @@ function AddHostModalContent({ visible, onClose, onCancel, onSaved }: AddHostMod
     isSaving,
     onSaved,
     t,
+    tryHandleOidcRejection,
   ]);
+
+  const handleOidcSignIn = useCallback(async () => {
+    if (!pendingOidcSignIn || isSaving) return;
+    setIsSaving(true);
+    setErrorMessage("");
+    try {
+      const { metadata, endpoint, useTls } = pendingOidcSignIn;
+      await startOidcSignIn({
+        issuer: metadata.issuer,
+        clientId: metadata.clientId,
+        ...(metadata.audience ? { audience: metadata.audience } : {}),
+        ...(metadata.scopes ? { scopes: metadata.scopes } : {}),
+        ...(metadata.wsTicketPath ? { wsTicketPath: metadata.wsTicketPath } : {}),
+        pendingHost: { endpoint, useTls },
+      });
+    } catch (error) {
+      setErrorMessage(
+        error instanceof Error ? error.message : directConnectionLabels.unableToConnect,
+      );
+      setIsSaving(false);
+    }
+  }, [directConnectionLabels.unableToConnect, isSaving, pendingOidcSignIn]);
+
+  const handleOidcSignInPress = useCallback(() => {
+    void handleOidcSignIn();
+  }, [handleOidcSignIn]);
 
   const handleSubmit = useCallback(() => {
     void handleSave();
@@ -436,6 +533,16 @@ function AddHostModalContent({ visible, onClose, onCancel, onSaved }: AddHostMod
       {errorMessage ? <Text style={styles.error}>{errorMessage}</Text> : null}
       {refusalPresentation ? (
         <HostRefusalInlineAlert presentation={refusalPresentation} testID="direct-host-refusal" />
+      ) : null}
+      {pendingOidcSignIn ? (
+        <Button
+          variant="default"
+          onPress={handleOidcSignInPress}
+          disabled={isSaving}
+          testID="direct-host-oidc-signin"
+        >
+          {t("hostRefusal.actions.signInWithSso")}
+        </Button>
       ) : null}
     </AdaptiveModalSheet>
   );

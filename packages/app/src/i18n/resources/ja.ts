@@ -2292,6 +2292,19 @@ export const ja: TranslationResources = {
       title: "パスワードが正しくありません",
       description: "保存されたパスワードがこのホストによって拒否されました。",
     },
+    oidcRequired: {
+      title: "サインインが必要です",
+      description: "このホストに接続するにはシングルサインオン（SSO）でサインインしてください。",
+    },
+    oidcSessionExpired: {
+      title: "セッションの有効期限が切れました",
+      description:
+        "SSOセッションの有効期限が切れました。再接続するにはもう一度サインインしてください。",
+    },
+    oidcInvalid: {
+      title: "サインインが拒否されました",
+      description: "このホストがSSO認証情報を拒否しました。もう一度サインインしてください。",
+    },
     updateRequired: {
       title: "接続するにはPaseoを更新してください",
       incompatibleDescription: "このホストには新しいバージョンのPaseoが必要です。",
@@ -2309,12 +2322,14 @@ export const ja: TranslationResources = {
     messageFromHost: "{{hostName}} からのメッセージ: 「{{message}}」",
     shortStatus: {
       passwordRequired: "パスワードが必要",
+      signInRequired: "サインインが必要",
       updateRequired: "更新が必要",
       pairingRequired: "ペアリングが必要",
       refused: "拒否されました",
     },
     actions: {
       enterPassword: "パスワードを入力",
+      signInWithSso: "SSOでサインイン",
       pairLink: "ペアリングリンクを貼り付け",
       scanQr: "QRコードをスキャン",
       checkForUpdates: "アップデートを確認",

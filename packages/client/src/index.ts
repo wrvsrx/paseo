@@ -1569,6 +1569,13 @@ function createGeneratedClientId(): string {
 }
 
 export type { DiffCompare, DiffState, DiffEntry, ResolvedShas } from "./diff/index.js";
+export {
+  deriveHttpBaseUrlFromWebSocketUrl,
+  discoverOidcProtectedResource,
+  exchangeOidcWsTicket,
+  type OidcWsTicketExchangeResult,
+} from "./oidc-auth.js";
+export type { DaemonClientOidcAuthConfig, DaemonClientOidcToken } from "./daemon-client-core.js";
 
 interface WorkspaceLabelAssignment {
   client: DaemonClient;

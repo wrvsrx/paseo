@@ -106,6 +106,7 @@ export {
   type NotificationPreferencesInput,
 } from "./notification-preferences.js";
 import { z } from "zod";
+import { OidcAuthChallengeMetadataSchema } from "./oidc-auth.js";
 import { defineSyncCollectionSchemas } from "./sync/schemas.js";
 import { TerminalActivitySchema } from "./terminal-activity.js";
 import { CLIENT_CAPS } from "./client-capabilities.js";
@@ -1815,6 +1816,12 @@ export const DaemonAuthPasswordSetRequestSchema = z.object({
   requestId: z.string(),
   password: z.string().nullable(),
   currentPassword: z.string().optional(),
+});
+
+export const DaemonAuthOidcRefreshRequestSchema = z.object({
+  type: z.literal("daemon.auth.oidc.refresh.request"),
+  requestId: z.string(),
+  token: z.string().min(1),
 });
 
 export const HubManagementDaemonConnectRequestSchema = z.object({
@@ -4151,6 +4158,7 @@ export const SessionInboundMessageSchema = z.discriminatedUnion("type", [
   DaemonGetPairingOfferRequestSchema,
   DaemonConfigReloadRequestSchema,
   DaemonAuthPasswordSetRequestSchema,
+  DaemonAuthOidcRefreshRequestSchema,
   HubManagementDaemonConnectRequestSchema,
   HubManagementDaemonGetStatusRequestSchema,
   HubManagementDaemonDisconnectRequestSchema,
@@ -4518,6 +4526,7 @@ export const ServerInfoStatusPayloadSchema = z
     desktopManaged: z.boolean().optional(),
     passwordConfigured: z.boolean().optional(),
     passwordManagedByEnv: z.boolean().optional(),
+    oidcConfigured: z.boolean().optional(),
     localCredentialAuth: z.boolean().optional(),
     capabilities: ServerCapabilitiesFromUnknownSchema.optional(),
     // COMPAT(providersSnapshot): added in v0.1.48, remove gating when all clients use snapshot
@@ -4599,6 +4608,8 @@ export const ServerInfoStatusPayloadSchema = z
         daemonConfigReload: z.boolean().optional(),
         // COMPAT(daemonPasswordManagement): added in v0.19.x, remove gate after 2027-06-15.
         daemonPasswordManagement: z.boolean().optional(),
+        // COMPAT(oidcAuth): added in v0.22.0, remove gate after 2027-06-19.
+        oidcAuth: z.boolean().optional(),
         // COMPAT(speechSettings): added in v0.12.0, remove gate after 2027-04-18.
         speechSettings: z.boolean().optional(),
         // COMPAT(relayConfig): added in v0.2.6, remove gate after 2027-01-31.
@@ -6401,6 +6412,14 @@ export const DaemonAuthPasswordSetResponseSchema = z.object({
     requestId: z.string(),
     passwordConfigured: z.boolean(),
     disconnectedSessionCount: z.number().int().nonnegative(),
+  }),
+});
+
+export const DaemonAuthOidcRefreshResponseSchema = z.object({
+  type: z.literal("daemon.auth.oidc.refresh.response"),
+  payload: z.object({
+    requestId: z.string(),
+    expiresAt: z.number().int().positive(),
   }),
 });
 
@@ -8767,6 +8786,7 @@ export const SessionOutboundMessageSchema = z.discriminatedUnion("type", [
   DaemonGetPairingOfferResponseSchema,
   DaemonConfigReloadResponseSchema,
   DaemonAuthPasswordSetResponseSchema,
+  DaemonAuthOidcRefreshResponseSchema,
   HubManagementDaemonConnectResponseSchema,
   HubManagementDaemonGetStatusResponseSchema,
   HubManagementDaemonDisconnectResponseSchema,
@@ -9060,6 +9080,8 @@ export type DaemonGetPairingOfferResponse = z.infer<typeof DaemonGetPairingOffer
 export type DaemonConfigReloadResponse = z.infer<typeof DaemonConfigReloadResponseSchema>;
 export type DaemonAuthPasswordSetRequest = z.infer<typeof DaemonAuthPasswordSetRequestSchema>;
 export type DaemonAuthPasswordSetResponse = z.infer<typeof DaemonAuthPasswordSetResponseSchema>;
+export type DaemonAuthOidcRefreshRequest = z.infer<typeof DaemonAuthOidcRefreshRequestSchema>;
+export type DaemonAuthOidcRefreshResponse = z.infer<typeof DaemonAuthOidcRefreshResponseSchema>;
 export type DiagnosticsResponse = z.infer<typeof DiagnosticsResponseSchema>;
 export type GetProvidersSnapshotResponseMessage = z.infer<
   typeof GetProvidersSnapshotResponseMessageSchema
@@ -9470,6 +9492,8 @@ export const WSHelloMessageSchema = z.object({
     .discriminatedUnion("kind", [
       z.object({ kind: z.literal("password"), password: z.string() }),
       z.object({ kind: z.literal("localCredential"), token: z.string() }),
+      z.object({ kind: z.literal("oidcTicket"), ticket: z.string().min(1) }),
+      z.object({ kind: z.literal("oidcToken"), token: z.string().min(1) }),
     ])
     .optional(),
   appVersion: z.string().optional(),
@@ -9535,6 +9559,7 @@ export const WSHelloRejectedMessageSchema = z.object({
   reason: z.string().min(1),
   accepts: z.array(z.string().min(1)).optional(),
   message: z.string().optional(),
+  oidc: OidcAuthChallengeMetadataSchema.optional(),
 });
 export type WSHelloRejectedMessage = z.infer<typeof WSHelloRejectedMessageSchema>;
 
