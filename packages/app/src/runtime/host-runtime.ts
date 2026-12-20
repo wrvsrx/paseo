@@ -751,6 +751,8 @@ function createDefaultDeps(
                       clientId: oidcConfig.clientId,
                       audience: oidcConfig.audience,
                       forceRefresh: tokenOpts?.forceRefresh,
+                      signal: tokenOpts?.signal,
+                      throwOnTransientError: true,
                     }),
                   ...(oidcConfig.wsTicketPath ? { wsTicketPath: oidcConfig.wsTicketPath } : {}),
                 },

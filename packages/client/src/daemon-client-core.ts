@@ -686,7 +686,10 @@ export interface DaemonClientOidcToken {
 }
 
 export interface DaemonClientOidcAuthConfig {
-  getAccessToken: (options?: { forceRefresh?: boolean }) => Promise<DaemonClientOidcToken | null>;
+  getAccessToken: (options?: {
+    forceRefresh?: boolean;
+    signal?: AbortSignal;
+  }) => Promise<DaemonClientOidcToken | null>;
   httpBaseUrl?: string;
   wsTicketPath?: string;
   fetch?: typeof fetch;
@@ -1514,6 +1517,13 @@ class PingTimeoutError extends Error {
   }
 }
 
+class OidcHandshakeRetryableError extends Error {
+  constructor(message: string, options?: { cause?: unknown }) {
+    super(message, options);
+    this.name = "OidcHandshakeRetryableError";
+  }
+}
+
 function toTimeoutError(error: unknown, label: string, timeoutMs: number): Error {
   if (error instanceof PingTimeoutError) {
     return new Error(`${label} timed out (${timeoutMs}ms)`);
@@ -1524,11 +1534,12 @@ function toTimeoutError(error: unknown, label: string, timeoutMs: number): Error
 interface ConnectionAttempt {
   startedAt: number;
   timeout: ReturnType<typeof setTimeout> | null;
+  abortController: AbortController;
 }
 
 const DEFAULT_RECONNECT_BASE_DELAY_MS = 1500;
 const DEFAULT_RECONNECT_MAX_DELAY_MS = 30000;
-const FOREGROUND_STALE_CONNECT_MS = 3_000;
+const FOREGROUND_STALE_CONNECT_MS = 2_000;
 const DEFAULT_SESSION_RPC_TIMEOUT_MS = 60_000;
 // Allow the daemon's 120-second run-start wait to finish and return its result.
 const SEND_AGENT_MESSAGE_TIMEOUT_MS = 150_000;
@@ -1536,12 +1547,14 @@ const SEND_AGENT_MESSAGE_TIMEOUT_MS = 150_000;
 const RECENT_PROVIDER_SESSIONS_TIMEOUT_MS = 100_000;
 const PUSH_TOKEN_REVOCATION_TIMEOUT_MS = 2_000;
 const DEFAULT_CONNECT_TIMEOUT_MS = 15_000;
+const OIDC_HANDSHAKE_FETCH_TIMEOUT_MS = 5_000;
 const DEFAULT_LIVENESS_TIMEOUT_MS = 5000;
 const LIVENESS_HEARTBEAT_INTERVAL_MS = 10_000;
 const LIVENESS_HEARTBEAT_TIMEOUT_MS = 15_000;
 // Window of each check after the app returns to the foreground. A socket that silently died
 // while the app was suspended stays OPEN and accepts sends, so only inbound frames prove it.
-const FOREGROUND_LIVENESS_TIMEOUT_MS = 5_000;
+// Two short windows (3s total) tolerate a brief radio wakeup hiccup without stalling for 10s.
+const FOREGROUND_LIVENESS_TIMEOUT_MS = 1_500;
 // A foreground window whose timer fires this much later than scheduled (wall clock) spanned
 // another suspension or a blocked JS thread, so its silence is no evidence either way.
 const SUSPENDED_WINDOW_SLACK_MS = 2_000;
@@ -2059,12 +2072,17 @@ export class DaemonClientCore {
     );
     this.lastServerInfoMessage = null;
     this.helloRejectionValue = null;
-    const attempt: ConnectionAttempt = { startedAt: Date.now(), timeout: null };
+    const attempt: ConnectionAttempt = {
+      startedAt: Date.now(),
+      timeout: null,
+      abortController: new AbortController(),
+    };
     this.connectionAttempt = attempt;
     this.updateConnectionState(
       { status: "connecting", attempt: this.reconnectAttempt },
       { event: trigger },
     );
+    this.armHandshakeTimeout(attempt);
 
     try {
       this.activeOidcExpiresAt = null;
@@ -2130,7 +2148,6 @@ export class DaemonClientCore {
         deliver: (frame) => this.handleTransportMessage(frame),
         onActivity: () => this.recordTransportActivity(),
       });
-      this.armHandshakeTimeout(attempt);
       this.transportCleanup = [
         transport.onOpen(() => {
           this.traceInstant("paseo.connection.open");
@@ -2229,14 +2246,18 @@ export class DaemonClientCore {
       ];
     } catch (error) {
       if (this.connectionAttempt !== attempt) return;
-      const message = error instanceof Error ? error.message : "Failed to connect";
+      const failure = error instanceof Error ? error : new Error("Failed to connect");
+      const message = failure.message;
       this.lastErrorValue = message;
       this.scheduleReconnect({
+        failure,
         reason: message,
         event: "CONNECT_FAILED",
         reasonCode: "connect_failed",
       });
-      this.rejectConnect(error instanceof Error ? error : new Error(message));
+      if (!(error instanceof OidcHandshakeRetryableError)) {
+        this.rejectConnect(failure);
+      }
     }
   }
 
@@ -8833,7 +8854,16 @@ export class DaemonClientCore {
     const httpBaseUrl = oidc.httpBaseUrl ?? deriveHttpBaseUrlFromWebSocketUrl(this.config.url);
     if (!httpBaseUrl) return undefined;
 
-    let tokenResult = await oidc.getAccessToken();
+    const signal = attempt.abortController.signal;
+    let tokenResult: DaemonClientOidcToken | null;
+    try {
+      tokenResult = await oidc.getAccessToken({ signal });
+    } catch (error) {
+      throw new OidcHandshakeRetryableError(
+        error instanceof Error ? error.message : "OIDC token refresh failed",
+        { cause: error },
+      );
+    }
     if (this.connectionAttempt !== attempt || !tokenResult) return undefined;
 
     let ticketResult = await exchangeOidcWsTicket({
@@ -8841,11 +8871,21 @@ export class DaemonClientCore {
       accessToken: tokenResult.token,
       wsTicketPath: oidc.wsTicketPath,
       fetch: oidc.fetch,
+      signal,
+      timeoutMs: OIDC_HANDSHAKE_FETCH_TIMEOUT_MS,
     });
     if (this.connectionAttempt !== attempt) return undefined;
 
     if (!ticketResult.ok && ticketResult.status === 401) {
-      const refreshed = await oidc.getAccessToken({ forceRefresh: true });
+      let refreshed: DaemonClientOidcToken | null;
+      try {
+        refreshed = await oidc.getAccessToken({ forceRefresh: true, signal });
+      } catch (error) {
+        throw new OidcHandshakeRetryableError(
+          error instanceof Error ? error.message : "OIDC token refresh failed",
+          { cause: error },
+        );
+      }
       if (this.connectionAttempt !== attempt || !refreshed) return undefined;
       tokenResult = refreshed;
       ticketResult = await exchangeOidcWsTicket({
@@ -8853,11 +8893,22 @@ export class DaemonClientCore {
         accessToken: refreshed.token,
         wsTicketPath: oidc.wsTicketPath,
         fetch: oidc.fetch,
+        signal,
+        timeoutMs: OIDC_HANDSHAKE_FETCH_TIMEOUT_MS,
       });
       if (this.connectionAttempt !== attempt) return undefined;
     }
 
-    if (!ticketResult.ok) return undefined;
+    if (!ticketResult.ok) {
+      // Transient transport/timeout/5xx errors must retry instead of opening an
+      // unauthenticated socket that would trigger a terminal hello.rejected refusal.
+      if (ticketResult.status === 0 || ticketResult.status >= 500) {
+        throw new OidcHandshakeRetryableError(
+          ticketResult.message || "OIDC WS ticket exchange failed",
+        );
+      }
+      return undefined;
+    }
     this.activeOidcExpiresAt = tokenResult.expiresAt;
     return [buildWsTicketProtocol(ticketResult.ticket)];
   }
@@ -8967,6 +9018,7 @@ export class DaemonClientCore {
     const attempt = this.connectionAttempt;
     if (!attempt) return;
     if (attempt.timeout !== null) clearTimeout(attempt.timeout);
+    attempt.abortController.abort();
     this.connectionAttempt = null;
   }
 

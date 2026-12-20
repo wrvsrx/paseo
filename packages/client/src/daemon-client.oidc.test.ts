@@ -7,6 +7,15 @@ import {
   exchangeOidcWsTicket,
 } from "./oidc-auth.js";
 
+function pendingUntilAborted<T>(signal?: AbortSignal | null, onAbort?: () => void): Promise<T> {
+  return new Promise<T>((_resolve, reject) => {
+    signal?.addEventListener("abort", () => {
+      onAbort?.();
+      reject(signal.reason ?? new Error("aborted"));
+    });
+  });
+}
+
 function createFakeTransportFactory() {
   const sentFrames: Array<Record<string, unknown>> = [];
   const connectCalls: Array<{
@@ -245,5 +254,137 @@ describe("client OIDC helpers and DaemonClientCore OIDC flow", () => {
       },
     });
     await client.close();
+  });
+
+  test("aborts a hung ws-ticket fetch at timeout and retries instead of opening an unauthenticated socket", async () => {
+    vi.useFakeTimers();
+    try {
+      const fake = createFakeTransportFactory();
+      let fetchCalls = 0;
+      const fetchMock = vi.fn((_url: string | URL | Request, init?: RequestInit) => {
+        fetchCalls += 1;
+        if (fetchCalls === 1) {
+          return pendingUntilAborted<Response>(init?.signal);
+        }
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({ ticket: "recovered-ticket", expiresAt: Date.now() + 30_000 }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          ),
+        );
+      }) as unknown as typeof fetch;
+
+      const client = new DaemonClientCore({
+        url: "wss://daemon.example.com/ws",
+        clientId: "web-retry",
+        transportFactory: fake.factory,
+        livenessHeartbeat: false,
+        reconnect: { enabled: true, baseDelayMs: 500, maxDelayMs: 1_000 },
+        oidc: {
+          getAccessToken: vi.fn().mockResolvedValue({
+            token: "jwt-initial",
+            expiresAt: Date.now() + 300_000,
+          }),
+          fetch: fetchMock,
+        },
+      });
+
+      const connectPromise = client.connect();
+      // First attempt's ws-ticket fetch hangs and times out after 5_000 ms without opening a WS.
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(fake.connectCalls).toHaveLength(0);
+      expect(client.helloRejection).toBeNull();
+
+      // Reconnect fires after baseDelayMs (500ms) and succeeds with the recovered ticket.
+      await vi.advanceTimersByTimeAsync(550);
+      expect(fake.connectCalls).toHaveLength(1);
+      expect(fake.connectCalls[0]?.protocols).toEqual(["paseo.ticket.recovered-ticket"]);
+
+      fake.emitServerMessage({
+        type: "session",
+        message: {
+          type: "status",
+          payload: {
+            status: "server_info",
+            serverId: "srv-1",
+            hostname: "pba",
+            version: "0.21.6",
+            oidcConfigured: true,
+            features: { oidcAuth: true },
+          },
+        },
+      });
+      await connectPromise;
+      await client.close();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  test("foreground stale-connect replacement aborts an in-flight OIDC token fetch", async () => {
+    vi.useFakeTimers();
+    try {
+      const fake = createFakeTransportFactory();
+      let abortedFirst = false;
+      const markAborted = () => {
+        abortedFirst = true;
+      };
+      let tokenCalls = 0;
+      const getAccessToken = vi.fn((options?: { signal?: AbortSignal }) => {
+        tokenCalls += 1;
+        if (tokenCalls === 1) {
+          return pendingUntilAborted<null>(options?.signal, markAborted);
+        }
+        return Promise.resolve({ token: "jwt-fresh", expiresAt: Date.now() + 300_000 });
+      });
+      const fetchMock = vi.fn(
+        async () =>
+          new Response(JSON.stringify({ ticket: "fresh-ticket", expiresAt: Date.now() + 30_000 }), {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          }),
+      ) as unknown as typeof fetch;
+
+      const client = new DaemonClientCore({
+        url: "wss://daemon.example.com/ws",
+        clientId: "web-fg-oidc",
+        transportFactory: fake.factory,
+        livenessHeartbeat: false,
+        reconnect: { enabled: true },
+        oidc: {
+          getAccessToken,
+          fetch: fetchMock,
+        },
+      });
+
+      const connectPromise = client.connect();
+      await vi.advanceTimersByTimeAsync(2_100);
+      expect(abortedFirst).toBe(false);
+
+      client.ensureConnected({ verify: true });
+      await vi.advanceTimersByTimeAsync(20);
+      expect(abortedFirst).toBe(true);
+      expect(fake.connectCalls).toHaveLength(1);
+      expect(fake.connectCalls[0]?.protocols).toEqual(["paseo.ticket.fresh-ticket"]);
+
+      fake.emitServerMessage({
+        type: "session",
+        message: {
+          type: "status",
+          payload: {
+            status: "server_info",
+            serverId: "srv-1",
+            hostname: "pba",
+            version: "0.21.6",
+            oidcConfigured: true,
+            features: { oidcAuth: true },
+          },
+        },
+      });
+      await connectPromise;
+      await client.close();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

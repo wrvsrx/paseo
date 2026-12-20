@@ -18,6 +18,14 @@ function createMemoryStorage(): OidcSessionStorage {
   };
 }
 
+function abortablePendingResponse(signal?: AbortSignal | null): Promise<Response> {
+  return new Promise<Response>((_resolve, reject) => {
+    signal?.addEventListener("abort", () => {
+      reject(signal.reason ?? new Error("aborted"));
+    });
+  });
+}
+
 function makeFakeJwt(payload: Record<string, unknown>): string {
   const header = Buffer.from(JSON.stringify({ alg: "ES256", typ: "JWT" })).toString("base64url");
   const body = Buffer.from(JSON.stringify(payload)).toString("base64url");
@@ -142,5 +150,44 @@ describe("OidcSessionStore", () => {
     });
     expect(result).toBeNull();
     expect(await store.getSession(issuer, "paseo")).toBeNull();
+  });
+
+  it("aborts a hung token refresh at timeoutMs and throws on transient failure when requested", async () => {
+    vi.useFakeTimers();
+    try {
+      const store = new OidcSessionStore(createMemoryStorage());
+      const now = 1_700_000_000_000;
+      await store.saveSession({
+        issuer,
+        clientId: "paseo",
+        scopes: ["openid"],
+        token: "expired",
+        refreshToken: "rt-live",
+        expiresAt: now - 10_000,
+        tokenEndpoint: `${issuer}/token`,
+        updatedAt: now - 100_000,
+      });
+
+      const fetchMock = vi.fn((_url: string | URL | Request, init?: RequestInit) =>
+        abortablePendingResponse(init?.signal),
+      ) as unknown as typeof fetch;
+
+      const promise = store.getValidAccessToken({
+        issuer,
+        clientId: "paseo",
+        fetch: fetchMock,
+        now: () => now,
+        timeoutMs: 2_000,
+        throwOnTransientError: true,
+      });
+      const expectation = expect(promise).rejects.toThrow("OIDC token refresh timed out (2000ms)");
+
+      await vi.advanceTimersByTimeAsync(2_000);
+      await expectation;
+      // Session is kept intact for retry after a transient timeout.
+      expect(await store.getSession(issuer, "paseo")).not.toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

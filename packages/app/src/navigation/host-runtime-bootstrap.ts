@@ -1,4 +1,5 @@
 import type { AppState } from "react-native";
+import { isWeb } from "@/constants/platform";
 import type { ActiveWorkspaceSelection } from "@/stores/navigation-active-workspace-store";
 import type {
   DaemonStartCondition,
@@ -254,13 +255,45 @@ export function resolveStartupRoute(input: ResolveStartupRouteInput): StartupRou
   return resolveReadyIndexStartupRoute(input);
 }
 
+export interface WebLifecycleTargets {
+  window: Pick<Window, "addEventListener" | "removeEventListener">;
+  document?: Pick<Document, "addEventListener" | "removeEventListener" | "visibilityState">;
+}
+
 export function bindHostRuntimeAppState(
   store: { setAppVisible: (visible: boolean) => void },
   appState: Pick<typeof AppState, "currentState" | "addEventListener">,
+  webLifecycle?: WebLifecycleTargets | null,
 ): () => void {
   const subscription = appState.addEventListener("change", (state) => {
     store.setAppVisible(state === "active");
   });
   store.setAppVisible(appState.currentState === "active");
-  return () => subscription.remove();
+
+  let targets: WebLifecycleTargets | null = null;
+  if (webLifecycle !== undefined) {
+    targets = webLifecycle;
+  } else if (isWeb && typeof window !== "undefined") {
+    targets = { window, document: typeof document !== "undefined" ? document : undefined };
+  }
+
+  if (!targets) {
+    return () => subscription.remove();
+  }
+
+  const handleWake = () => {
+    if (targets.document?.visibilityState === "hidden") return;
+    store.setAppVisible(true);
+  };
+
+  targets.window.addEventListener("online", handleWake);
+  targets.window.addEventListener("pageshow", handleWake);
+  targets.document?.addEventListener("resume", handleWake);
+
+  return () => {
+    subscription.remove();
+    targets.window.removeEventListener("online", handleWake);
+    targets.window.removeEventListener("pageshow", handleWake);
+    targets.document?.removeEventListener("resume", handleWake);
+  };
 }

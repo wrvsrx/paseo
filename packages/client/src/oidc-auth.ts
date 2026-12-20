@@ -28,18 +28,54 @@ export function deriveHttpBaseUrlFromWebSocketUrl(wsUrl: string): string | null 
   }
 }
 
+export const DEFAULT_OIDC_FETCH_TIMEOUT_MS = 5_000;
+
+function createTimedAbortSignal(
+  timeoutMs: number,
+  outerSignal?: AbortSignal,
+): { signal: AbortSignal; cleanup: () => void } {
+  const controller = new AbortController();
+  const onOuterAbort = () => {
+    controller.abort(outerSignal?.reason ?? new Error("Aborted"));
+  };
+  if (outerSignal) {
+    if (outerSignal.aborted) {
+      onOuterAbort();
+    } else {
+      outerSignal.addEventListener("abort", onOuterAbort, { once: true });
+    }
+  }
+  const timer = setTimeout(() => {
+    controller.abort(new Error(`OIDC request timed out (${timeoutMs}ms)`));
+  }, timeoutMs);
+  (timer as unknown as { unref?: () => void }).unref?.();
+  return {
+    signal: controller.signal,
+    cleanup: () => {
+      clearTimeout(timer);
+      outerSignal?.removeEventListener("abort", onOuterAbort);
+    },
+  };
+}
+
 export async function discoverOidcProtectedResource(
   httpBaseUrl: string,
   fetchImpl: typeof fetch = globalThis.fetch,
+  options?: { signal?: AbortSignal; timeoutMs?: number },
 ): Promise<OidcAuthChallengeMetadata | null> {
   if (typeof fetchImpl !== "function") {
     return null;
   }
   const normalizedBase = httpBaseUrl.replace(/\/+$/u, "");
+  const { signal, cleanup } = createTimedAbortSignal(
+    Math.max(1, options?.timeoutMs ?? DEFAULT_OIDC_FETCH_TIMEOUT_MS),
+    options?.signal,
+  );
   try {
     const response = await fetchImpl(`${normalizedBase}${OIDC_PROTECTED_RESOURCE_PATH}`, {
       method: "GET",
       headers: { Accept: "application/json" },
+      signal,
     });
     if (!response.ok) {
       return null;
@@ -52,6 +88,8 @@ export async function discoverOidcProtectedResource(
     return oidcChallengeFromProtectedResource(parsed.data);
   } catch {
     return null;
+  } finally {
+    cleanup();
   }
 }
 
@@ -60,6 +98,8 @@ export async function exchangeOidcWsTicket(input: {
   accessToken: string;
   wsTicketPath?: string;
   fetch?: typeof fetch;
+  signal?: AbortSignal;
+  timeoutMs?: number;
 }): Promise<OidcWsTicketExchangeResult> {
   const fetchImpl = input.fetch ?? globalThis.fetch;
   if (typeof fetchImpl !== "function") {
@@ -67,6 +107,10 @@ export async function exchangeOidcWsTicket(input: {
   }
   const normalizedBase = input.httpBaseUrl.replace(/\/+$/u, "");
   const ticketPath = input.wsTicketPath?.startsWith("/") ? input.wsTicketPath : OIDC_WS_TICKET_PATH;
+  const { signal, cleanup } = createTimedAbortSignal(
+    Math.max(1, input.timeoutMs ?? DEFAULT_OIDC_FETCH_TIMEOUT_MS),
+    input.signal,
+  );
 
   try {
     const response = await fetchImpl(`${normalizedBase}${ticketPath}`, {
@@ -75,6 +119,7 @@ export async function exchangeOidcWsTicket(input: {
         Authorization: `Bearer ${input.accessToken}`,
         Accept: "application/json",
       },
+      signal,
     });
     if (!response.ok) {
       let message = `WS ticket exchange failed (${response.status})`;
@@ -104,5 +149,7 @@ export async function exchangeOidcWsTicket(input: {
       status: 0,
       message: error instanceof Error ? error.message : String(error),
     };
+  } finally {
+    cleanup();
   }
 }

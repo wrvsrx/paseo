@@ -10,6 +10,33 @@ export interface OidcSessionStorage {
 
 const STORAGE_KEY = "paseo:oidc:sessions:v1";
 const EXPIRY_REFRESH_BUFFER_MS = 60_000;
+export const DEFAULT_OIDC_REFRESH_TIMEOUT_MS = 5_000;
+
+function raceWithAbortSignal<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (!signal) return promise;
+  if (signal.aborted) {
+    const reason = signal.reason;
+    return Promise.reject(reason instanceof Error ? reason : new Error("OIDC refresh aborted"));
+  }
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => {
+      const reason = signal.reason;
+      reject(reason instanceof Error ? reason : new Error("OIDC refresh aborted"));
+    };
+    signal.addEventListener("abort", onAbort, { once: true });
+    void promise.then(
+      (value) => {
+        signal.removeEventListener("abort", onAbort);
+        resolve(value);
+        return value;
+      },
+      (error) => {
+        signal.removeEventListener("abort", onAbort);
+        reject(error);
+      },
+    );
+  });
+}
 
 interface DecodedJwtClaims {
   readonly aud?: string | string[];
@@ -164,7 +191,13 @@ export function oidcSessionKey(issuer: string, clientId: string): string {
 
 export class OidcSessionStore {
   private readonly storage: OidcSessionStorage;
-  private readonly inflightRefreshes = new Map<string, Promise<DaemonClientOidcToken | null>>();
+  private readonly inflightRefreshes = new Map<
+    string,
+    Promise<
+      | { readonly ok: true; readonly token: DaemonClientOidcToken }
+      | { readonly ok: false; readonly transient: boolean; readonly message: string }
+    >
+  >();
 
   constructor(storage: OidcSessionStorage = AsyncStorage) {
     this.storage = storage;
@@ -218,6 +251,9 @@ export class OidcSessionStore {
     forceRefresh?: boolean;
     fetch?: typeof fetch;
     now?: () => number;
+    signal?: AbortSignal;
+    timeoutMs?: number;
+    throwOnTransientError?: boolean;
   }): Promise<DaemonClientOidcToken | null> {
     const now = input.now ?? (() => Date.now());
     const key = oidcSessionKey(input.issuer, input.clientId);
@@ -239,21 +275,28 @@ export class OidcSessionStore {
       return null;
     }
 
-    const existingRefresh = this.inflightRefreshes.get(key);
-    if (existingRefresh) {
-      return existingRefresh;
+    let refreshPromise = this.inflightRefreshes.get(key);
+    if (!refreshPromise) {
+      refreshPromise = this.performRefresh({
+        session,
+        expectedAudience: input.audience ?? session.audience ?? session.clientId,
+        fetchImpl: input.fetch ?? globalThis.fetch,
+        now,
+        timeoutMs: Math.max(1, input.timeoutMs ?? DEFAULT_OIDC_REFRESH_TIMEOUT_MS),
+      }).finally(() => {
+        this.inflightRefreshes.delete(key);
+      });
+      this.inflightRefreshes.set(key, refreshPromise);
     }
 
-    const refreshPromise = this.performRefresh({
-      session,
-      expectedAudience: input.audience ?? session.audience ?? session.clientId,
-      fetchImpl: input.fetch ?? globalThis.fetch,
-      now,
-    }).finally(() => {
-      this.inflightRefreshes.delete(key);
-    });
-    this.inflightRefreshes.set(key, refreshPromise);
-    return refreshPromise;
+    const result = await raceWithAbortSignal(refreshPromise, input.signal);
+    if (result.ok) {
+      return result.token;
+    }
+    if (result.transient && input.throwOnTransientError) {
+      throw new Error(result.message);
+    }
+    return null;
   }
 
   private async performRefresh(input: {
@@ -261,11 +304,21 @@ export class OidcSessionStore {
     expectedAudience: string;
     fetchImpl: typeof fetch;
     now: () => number;
-  }): Promise<DaemonClientOidcToken | null> {
-    const { session, expectedAudience, fetchImpl, now } = input;
+    timeoutMs: number;
+  }): Promise<
+    | { readonly ok: true; readonly token: DaemonClientOidcToken }
+    | { readonly ok: false; readonly transient: boolean; readonly message: string }
+  > {
+    const { session, expectedAudience, fetchImpl, now, timeoutMs } = input;
     if (typeof fetchImpl !== "function" || !session.refreshToken) {
-      return null;
+      return { ok: false, transient: false, message: "OIDC refresh unavailable" };
     }
+
+    const controller = new AbortController();
+    const timer = setTimeout(() => {
+      controller.abort(new Error(`OIDC token refresh timed out (${timeoutMs}ms)`));
+    }, timeoutMs);
+    (timer as unknown as { unref?: () => void }).unref?.();
 
     try {
       const form = new URLSearchParams({
@@ -280,22 +333,28 @@ export class OidcSessionStore {
           Accept: "application/json",
         },
         body: form.toString(),
+        signal: controller.signal,
       });
 
       if (response.status === 400 || response.status === 401) {
         await this.clearSession(session.issuer, session.clientId);
-        return null;
+        return { ok: false, transient: false, message: "OIDC refresh token rejected" };
       }
       if (!response.ok) {
-        return session.expiresAt > now()
-          ? { token: session.token, expiresAt: session.expiresAt }
-          : null;
+        if (session.expiresAt > now()) {
+          return { ok: true, token: { token: session.token, expiresAt: session.expiresAt } };
+        }
+        return {
+          ok: false,
+          transient: response.status >= 500 || response.status === 429,
+          message: `OIDC token refresh failed (${response.status})`,
+        };
       }
 
       const body = (await response.json()) as OidcTokenEndpointResponse;
       const selected = selectBearerJwtFromTokenResponse(body, expectedAudience, now());
       if (!selected) {
-        return null;
+        return { ok: false, transient: false, message: "Invalid OIDC token response" };
       }
 
       const updated: StoredOidcSession = {
@@ -310,11 +369,18 @@ export class OidcSessionStore {
         updatedAt: now(),
       };
       await this.saveSession(updated);
-      return { token: updated.token, expiresAt: updated.expiresAt };
-    } catch {
-      return session.expiresAt > now()
-        ? { token: session.token, expiresAt: session.expiresAt }
-        : null;
+      return { ok: true, token: { token: updated.token, expiresAt: updated.expiresAt } };
+    } catch (error) {
+      if (session.expiresAt > now()) {
+        return { ok: true, token: { token: session.token, expiresAt: session.expiresAt } };
+      }
+      return {
+        ok: false,
+        transient: true,
+        message: error instanceof Error ? error.message : "OIDC token refresh failed",
+      };
+    } finally {
+      clearTimeout(timer);
     }
   }
 }

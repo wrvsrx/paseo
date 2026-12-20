@@ -472,4 +472,67 @@ describe("host runtime app lifecycle", () => {
       expect(subscribed).toBe(false);
     },
   );
+
+  it("wakes host runtime on web online, pageshow, and resume events when not hidden", () => {
+    const visibility: boolean[] = [];
+    const windowListeners = new Map<string, Set<EventListener>>();
+    const docListeners = new Map<string, Set<EventListener>>();
+    let visibilityState: DocumentVisibilityState = "visible";
+
+    const add =
+      (map: Map<string, Set<EventListener>>) =>
+      (event: string, fn: EventListenerOrEventListenerObject) => {
+        if (typeof fn !== "function") return;
+        const set = map.get(event) ?? new Set<EventListener>();
+        set.add(fn);
+        map.set(event, set);
+      };
+    const remove =
+      (map: Map<string, Set<EventListener>>) =>
+      (event: string, fn: EventListenerOrEventListenerObject) => {
+        if (typeof fn !== "function") return;
+        map.get(event)?.delete(fn);
+      };
+    const emit = (map: Map<string, Set<EventListener>>, event: string) => {
+      for (const fn of map.get(event) ?? []) fn({} as Event);
+    };
+
+    const dispose = bindHostRuntimeAppState(
+      { setAppVisible: (visible) => visibility.push(visible) },
+      {
+        currentState: "active",
+        addEventListener: () => ({ remove: () => {} }),
+      },
+      {
+        window: {
+          addEventListener: add(windowListeners),
+          removeEventListener: remove(windowListeners),
+        },
+        document: {
+          get visibilityState() {
+            return visibilityState;
+          },
+          addEventListener: add(docListeners),
+          removeEventListener: remove(docListeners),
+        },
+      },
+    );
+
+    expect(visibility).toEqual([true]);
+    emit(windowListeners, "online");
+    emit(windowListeners, "pageshow");
+    emit(docListeners, "resume");
+    expect(visibility).toEqual([true, true, true, true]);
+
+    visibilityState = "hidden";
+    emit(windowListeners, "online");
+    expect(visibility).toEqual([true, true, true, true]);
+
+    dispose();
+    visibilityState = "visible";
+    emit(windowListeners, "online");
+    emit(windowListeners, "pageshow");
+    emit(docListeners, "resume");
+    expect(visibility).toEqual([true, true, true, true]);
+  });
 });
